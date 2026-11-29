@@ -126,6 +126,7 @@ from .verify import (
     VerifierOptions,
     VerifierResult,
     VerifierSeams,
+    card_list_issuers,
     validate_entity_card,
     verify,
 )
@@ -182,6 +183,7 @@ __all__ = [
     "VerifierResult",
     "VerifierSeams",
     "capability_name",
+    "card_list_issuers",
     "check_capabilities",
     "check_chain_revocation",
     "check_status_entry",

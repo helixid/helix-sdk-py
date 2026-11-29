@@ -226,6 +226,22 @@ def _revocation_seam(seams: VerifierSeams, options: VerifierOptions) -> Optional
     return revocation_checker_of(seams.fetch_status_list, options.max_clock_skew_ms) if callable(seams.fetch_status_list) else None
 
 
+def card_list_issuers(agent_did: str, resolve_did: Optional[DidResolver]) -> List[str]:
+    """Who issued the identity credential behind an agent's card, and so keeps
+    the list its ``revocation`` entry names: the top-level ``controller`` of the
+    agent's DID document (its account's DID; one DID, or each of several), and
+    the agent's own DID when the document names none or cannot be read."""
+    if not callable(resolve_did):
+        return [agent_did]
+    try:
+        document = resolve_did(agent_did)
+    except Exception:  # noqa: BLE001 - a document that cannot be read names no controller
+        return [agent_did]
+    controller = document.get("controller") if isinstance(document, Mapping) else None
+    named = [did for did in (controller if isinstance(controller, list) else [controller]) if isinstance(did, str) and did.startswith("did:")]
+    return list(dict.fromkeys(named)) if named else [agent_did]
+
+
 def _request_scopes(options: VerifierOptions, allowed_action: Sequence[str]) -> Sequence[str]:
     """The scopes a request touches, which pick the status cache TTL: the invoked action, else what the leaf allows."""
     return list(allowed_action) if options.action is None else [options.action]
@@ -378,8 +394,10 @@ def verify(
             refusals.add(ReasonCodes.ROOT_NOT_RESPONSIBLE_PARTY, f"the root issuer {summary.responsible_party} is not the card's responsibleParty {responsible}")
             return _refused(refusals, summary, **proved)
     # The card's own revocation entry (SPEC-ENTITY-CARD section 10.3; Cleanup, Harish's pick A): a
-    # revoked agent is refused. The list's keeper is the card's DID unless the configuration binds the
-    # URL (status_list_issuers) to another issuer, as a Helix card's list is bound to Helix.
+    # revoked agent is refused. The entry is the agent's identity credential's, which its account
+    # issues (Harish, 2026-11-28): the list is kept by the controller the agent's DID document names,
+    # and by the agent's own DID when the document names none. A configured binding
+    # (status_list_issuers) still decides first.
     card_fresh = True
     card_revocation = entity_card.get("revocation") if entity_card is not None else None
     if entity_card is not None and card_revocation is not None:
@@ -388,13 +406,18 @@ def verify(
             refusals.add(ReasonCodes.STATUS_SEAM_MISSING, "no fetch_status_list seam: the card's revocation entry cannot be read")
             return _refused(refusals, summary, **proved)
         entry = {"type": "BitstringStatusListEntry", "statusPurpose": "revocation", **card_revocation}
-        try:
-            card_verdict = card_checker(
-                {"issuer": entity_card["id"], "credentialStatus": entry},
-                RevocationContext(now_ms=now, scopes=_request_scopes(options, leaf_allowed_action), reads=reads, live=options.live_status),
-            )
-        except Exception as exc:  # noqa: BLE001 - a checker that raises fails closed
-            card_verdict = RevocationVerdict(True, False, ReasonCodes.STATUS_UNAVAILABLE, f"the revocation check failed: {exc}")
+        card_verdict = RevocationVerdict(True, False, ReasonCodes.STATUS_UNAVAILABLE, "the revocation check did not run")
+        # One controller is the rule; a document naming several is read for each until one of them signed the list.
+        for list_issuer in card_list_issuers(agent_did, seams.resolve_did):
+            try:
+                card_verdict = card_checker(
+                    {"issuer": list_issuer, "credentialStatus": entry},
+                    RevocationContext(now_ms=now, scopes=_request_scopes(options, leaf_allowed_action), reads=reads, live=options.live_status),
+                )
+            except Exception as exc:  # noqa: BLE001 - a checker that raises fails closed
+                card_verdict = RevocationVerdict(True, False, ReasonCodes.STATUS_UNAVAILABLE, f"the revocation check failed: {exc}")
+            if not card_verdict.revoked or card_verdict.code != ReasonCodes.STATUS_LIST_MISMATCH:
+                break
         if card_verdict.revoked:
             refusals.add(card_verdict.code or ReasonCodes.STATUS_REVOKED, f"the card's revocation entry: {card_verdict.message or 'revoked'}")
             return _refused(refusals, summary, **proved)
