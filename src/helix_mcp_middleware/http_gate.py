@@ -16,12 +16,19 @@ when an authorization server is down), runs the KYA-OS session layer when
 out), runs the call in the caller's delegation context and audit call, and
 replays the body to the app behind it. It serves the RFC 9728 metadata itself.
 Other methods on the MCP path answer 405 (stateless, JSON responses: every
-message is verified); any other path, and lifespan, go to the app behind it."""
+message is verified); any other path, and lifespan, go to the app behind it.
+
+Audit: the gate sends it by itself with ``HELIX_API_KEY`` (see
+``gate_audit.py`` and the ``audit`` option), and at startup prints
+``HelixID: audit OK`` or the exact reason it is not."""
 
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
+from concurrent.futures import Future
 from contextlib import nullcontext
 from dataclasses import dataclass, fields, replace
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence
@@ -32,6 +39,7 @@ from helix_sdk.verifier import read_carried_chain, read_request_proof
 from .credentials import _header_values
 from .delegation.outbound import delegation_context_of, run_with_delegation
 from .errors import AuthorizationServerUnavailableError
+from .gate_audit import GateAudit, GateAuditCheck, GateAuditSettings, create_gate_audit, is_audit_trail
 from .kyaos.nonce_store_env import nonce_store_from_env
 from .kyaos.runtime import KyaOsDenied, KyaOsNeedsAuthorization
 from .metadata import build_protected_resource_metadata, protected_resource_metadata_url, to_http_error_response
@@ -63,13 +71,21 @@ class HelixMcpGateOptions(MCPMiddlewareOptions):
     scopes_supported: Optional[Sequence[str]] = None
     """``scopes_supported``; default every scope in tool_scopes, resource_scopes and prompt_scopes."""
     audit: Any = None
-    """An McpAuditTrail: the tool-call lifecycle (``session.established``, ``tool.call.denied`` when the gate refuses; the tools
-    record started / completed through ``audit_tool_handlers``). Its ``tool_audit_sink()`` is the gate's audit_sink unless one is given."""
+    """Audit. Left out (None), the gate sends it by itself with ``HELIX_API_KEY``: to ``https://api.helixid.dev`` (or
+    ``DEFAULT_HELIX_API_URL``), and to ``HELIX_API_URL`` too when that is set to a different address. At startup it prints
+    ``HelixID: audit OK`` or the exact reason it is not. A write that fails is a warning and the tool call runs. Pass settings
+    to change that (a ``GateAuditSettings`` or a dict: ``{"include_tool_names": True}``, ``{"delivery": "required"}``), an
+    ``McpAuditTrail`` of your own to send it elsewhere, or ``False`` for none.
+
+    What is recorded (KYA-OS AAP-1): every decision, and the tool-call lifecycle: ``session.established``, then
+    ``tool.call.started`` / ``completed`` / ``failed`` (the tools record these through ``audit_tool_handlers``), or
+    ``tool.call.denied`` when the gate refuses. The trail's ``tool_audit_sink()`` is the gate's ``audit_sink`` unless one is given."""
     kyaos: Any = None
     """The KYA-OS runtime (story L2-A): the handshake tool (open to anonymous agents, listed with no scope and any level),
     sessions, and a server-signed proof on every tool call outcome."""
     env: Optional[Mapping[str, str]] = None
-    """Where the replay store is read from (KYAOS_NONCE_STORE, ...) when the verifier is built here and names none; default os.environ."""
+    """Where the replay store is read from (KYAOS_NONCE_STORE, ...) when the verifier is built here and names none, and where
+    the gate's own audit reads ``HELIX_API_KEY``, ``DEFAULT_HELIX_API_URL`` and ``HELIX_API_URL``; default os.environ."""
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     """Largest request body read, in bytes."""
     trust_proxy: bool = False
@@ -142,7 +158,18 @@ class HelixMcpGate:
     (see the module docstring). ``app`` is the MCP Streamable HTTP app; options
     come as a ``HelixMcpGateOptions`` or as keyword arguments (what Starlette's
     ``add_middleware`` passes). ``gate`` is the underlying async gate,
-    ``metadata`` / ``metadata_url`` / ``mcp_path`` what it serves."""
+    ``metadata`` / ``metadata_url`` / ``mcp_path`` what it serves.
+
+    ``audit`` is the trail the gate records through, or None when audit is
+    off. ``audit_ready`` is a ``concurrent.futures.Future`` holding the
+    startup check of the built-in audit, one ``GateAuditCheck`` per address:
+    ``gate.audit_ready.result(timeout=5)`` waits for it and returns the list
+    (``await asyncio.wrap_future(gate.audit_ready)`` on an event loop). The
+    list is empty for a trail of your own, ``audit=False`` or
+    ``startup_check=False``. The check runs once, when the gate is built, on a
+    daemon thread (so a slow or unreachable API never delays or breaks
+    start-up); when audit is off nothing is asked, so the reason is printed
+    and the future is done before the constructor returns."""
 
     def __init__(self, app: Any, options: Optional[HelixMcpGateOptions] = None, **kwargs: Any) -> None:
         if options is not None and kwargs:
@@ -173,13 +200,39 @@ class HelixMcpGate:
             gate_options.tool_scopes = {**opts.tool_scopes, kyaos.handshake_tool_name: []}
         if kyaos is not None:
             gate_options.tools = {**(opts.tools or {}), kyaos.handshake_tool_name: {"minimum_level": "L1"}}
-        if opts.audit_sink is None and opts.audit is not None:
-            gate_options.audit_sink = opts.audit.tool_audit_sink()
+        # Audit: a trail of the host's own, none, or the one the gate builds and checks by itself.
+        own_audit: Optional[GateAudit] = None
+        settings: Optional[GateAuditSettings] = None
+        if opts.audit is not False and not is_audit_trail(opts.audit):
+            settings = opts.audit if isinstance(opts.audit, GateAuditSettings) else GateAuditSettings(**(opts.audit or {}))
+            own_audit = create_gate_audit(
+                service_did=opts.service_did or opts.expected_target_service or getattr(opts.verifier, "service_did", None),
+                env=opts.env if opts.env is not None else os.environ,
+                **{f.name: getattr(settings, f.name) for f in fields(GateAuditSettings)},
+            )
+        self.audit: Any = opts.audit if is_audit_trail(opts.audit) else own_audit.trail if own_audit is not None else None
+        self.audit_ready: "Future[List[GateAuditCheck]]" = Future()
+        if own_audit is None or settings is None or settings.startup_check is False:
+            self.audit_ready.set_result([])
+        elif own_audit.trail is None:
+            # Off: nothing is asked, so the reason is printed here and now.
+            self._check_audit(own_audit)
+        else:
+            threading.Thread(target=self._check_audit, args=(own_audit,), name="helix-audit-check", daemon=True).start()
+        if opts.audit_sink is None and self.audit is not None:
+            gate_options.audit_sink = self.audit.tool_audit_sink()
         if isinstance(opts.verifier, LocalVerifierOptions) and opts.verifier.nonce_store is None:
             clock = opts.verifier.clock
             store = kyaos.nonce_store if kyaos is not None else nonce_store_from_env(opts.env, now=(lambda: clock() / 1000) if clock is not None else time.time)
             gate_options.verifier = replace(opts.verifier, nonce_store=store)
         self.gate = async_helixid_mcp_middleware(gate_options)
+
+    def _check_audit(self, own_audit: GateAudit) -> None:
+        """Runs the startup check and settles ``audit_ready``; a check that cannot run is an empty list, never an error."""
+        try:
+            self.audit_ready.set_result(own_audit.check())
+        except Exception:  # noqa: BLE001 - the check never breaks start-up
+            self.audit_ready.set_result([])
 
     def _client_ip(self, scope: Mapping[str, Any], headers: Mapping[str, Any]) -> Optional[str]:
         if self.options.trust_proxy:
@@ -253,7 +306,7 @@ class HelixMcpGate:
         first_params = body.get("params") if is_tool_call and isinstance(body.get("params"), dict) else {}
         first_name = first_params.get("name") if isinstance(first_params.get("name"), str) else None
         # One audited call per tools/call; the KYA-OS handshake is no gated tool call, so it is not audited as one.
-        audited = opts.audit is not None and is_tool_call and not (kyaos is not None and kyaos.is_handshake(first_name))
+        audited = self.audit is not None and is_tool_call and not (kyaos is not None and kyaos.is_handshake(first_name))
 
         async def server_error(error: BaseException) -> None:
             if opts.on_server_error is not None:
@@ -267,7 +320,7 @@ class HelixMcpGate:
                 await respond(500, {"error": "server_error"})
 
         try:
-            with (opts.audit.begin_tool_call(first_name) if audited else nullcontext()) as call_audit:
+            with (self.audit.begin_tool_call(first_name) if audited else nullcontext()) as call_audit:
 
                 async def refuse(error: BaseException, proof: Optional[Dict[str, Any]] = None) -> None:
                     # Audited by its code (never its message): denied when the caller is answered 401/403, failed when it is a server fault.

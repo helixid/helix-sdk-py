@@ -66,7 +66,6 @@ class HelixClient:
             resolved_base_url = _DEFAULT_ENTERPRISE_URL
 
         self._sdk_only_mode = resolved_base_url is None
-        self._api_audit_enabled = resolved_base_url is not None and bool(admin_api_key or api_key)
         self._base_url = (
             resolved_base_url[:-1] if resolved_base_url and resolved_base_url.endswith("/") else resolved_base_url
         )
@@ -221,23 +220,6 @@ class HelixClient:
         qs = _query_string({"eventType": event_type, "family": family, "since": since, "cursor": cursor, "limit": limit})
         return self._http_required().get(f"/v1/audit-log{qs}")
 
-    def record_audit_event(self, event: Dict[str, Any]) -> None:
-        """Records one typed producer event (``POST /v1/audit-log/events``):
-        the body is the event exactly as an ``AuditTrail`` built it, validated
-        strictly by the API. A no-op without an API key (audit writes need
-        one). Errors propagate: a producer that must not fail on an audit
-        write (the wallet) catches them."""
-        if not self._api_audit_enabled:
-            return
-        self._http_required().post("/v1/audit-log/events", event)
-
-    def audit_sink(self) -> Any:
-        """An ``AuditSink`` (helix_sdk.audit) for an ``AuditTrail`` whose
-        events this client should report to the API."""
-        from .audit import CallbackAuditSink
-
-        return CallbackAuditSink(lambda entry: self.record_audit_event(entry.event))
-
     # -- Sessions ------------------------------------------------------------
 
     def fetch_session_public_key(self) -> str:
@@ -250,12 +232,15 @@ class HelixClient:
     # -- Onboarding ------------------------------------------------------------
 
     def onboard_agent(self, enrollment_token: str, domains: Optional[List[str]] = None) -> Dict[str, Any]:
-        """Onboards an agent in one call -- agent self-custody has been
-        retired. The server generates and holds the private key itself; no
-        local keypair, no wallet file. Returns {agentDid, vcId} only.
-        `enrollment_token` must already exist (POST /v1/enrollment-tokens,
-        not exposed as an SDK method -- an agent-owner action, not something
-        the onboarding agent itself does)."""
+        """Onboards an agent in one call through the legacy enrolment route
+        (`POST /v1/onboard`): the server generates and holds the private key,
+        so there is no local keypair, wallet file or passphrase. Returns
+        {agentDid, vcId} only. New agents are created through the custody
+        routes instead: in the console (a Helix-held key by default), or with
+        `helix init` (`helix-custody init` in Python) to keep a key of your
+        own. `enrollment_token` must already exist (POST
+        /v1/enrollment-tokens, not exposed as an SDK method -- an agent-owner
+        action, not something the onboarding agent itself does)."""
         self._assert_api_configured()
         return self._http_required().post(
             "/v1/onboard",

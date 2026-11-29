@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional
 
+from helix_sdk.audit import audit_failure_warner
 from helix_sdk.verifier import read_carried_chain, read_request_proof
 
 from .credentials import extract_credential, meta_mapping
@@ -186,14 +187,16 @@ def helixid_mcp_middleware(options: MCPMiddlewareOptions) -> Callable[[MCPToolCa
                 fields[key] = ctx[key]
         return fields
 
+    # A failed audit write never blocks the call: it is a warning (or `on_audit_error`'s to handle).
+    audit_failed = options.on_audit_error or audit_failure_warner()
+
     def deliver(event: Dict[str, Any]) -> None:
         if options.audit_sink is None:
             return
         try:
             _refuse_awaitable(options.audit_sink(event), "audit_sink")
         except Exception as exc:  # noqa: BLE001 - a failing sink never blocks a call
-            if options.on_audit_error is not None:
-                options.on_audit_error(exc)
+            audit_failed(exc)
 
     def audit(ctx: Dict[str, Any], caller: Dict[str, Any], denied: Optional[Dict[str, str]]) -> None:
         ctx["audited"] = True

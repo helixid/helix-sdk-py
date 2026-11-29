@@ -14,8 +14,9 @@ the typed events of the protocol (``proof.verified`` / ``proof.rejected``,
 (``session.established``, ``tool.call.started`` / ``completed`` / ``failed`` /
 ``denied``) under one correlation id. Every event goes through the SDK's
 ``AuditTrail``: strictly validated, references bounded, sequenced per source,
-digested, and handed to a reporter (``create_helix_audit_reporter``:
-``POST /v1/audit-log/events``).
+digested, and handed to a reporter. The gate builds the trail and its
+reporters by itself (``gate_audit.py``: ``POST /v1/audit/submissions``); build
+one here only for a destination of your own.
 
 No event ever holds tool arguments, a response, a bearer token or a VP. An
 OAuth subject enters only as a keyed commitment under a key the trail holds;
@@ -181,7 +182,7 @@ class McpAuditTrail:
         new_event_id: Optional[Callable[[], str]] = None,
         on_error: Optional[Callable[[BaseException], None]] = None,
     ) -> None:
-        """``reporter`` receives every recorded entry (``create_helix_audit_reporter``,
+        """``reporter`` receives every recorded entry (``create_helix_audit_delivery``,
         a ``MemoryAuditSink``, ...). ``service_did`` is this server's DID: the
         default producer (as a pairwise DID) and the resource of every event.
         ``source_id`` defaults to ``mcp-middleware:<service_did>``;
@@ -490,40 +491,6 @@ class McpAuditTrail:
             return None
 
 
-class _HelixAuditReporter:
-    """An ``AuditSink`` that posts each recorded event, exactly as the trail built it, to the HelixID API."""
-
-    def __init__(self, base_url: str, api_key: str, timeout_seconds: float, http: Any) -> None:
-        self._url = f"{base_url.rstrip('/')}/v1/audit-log/events"
-        self._api_key = api_key
-        self._timeout = timeout_seconds
-        self._http = http
-
-    def append(self, entry: AuditTrailEntry) -> None:
-        client = self._http
-        if client is None:
-            import requests
-
-            client = requests
-        # The canonical text is the event's JSON; the API re-derives the same digest from it.
-        res = client.post(
-            self._url,
-            data=entry.canonical.encode("utf-8"),
-            headers={"content-type": "application/json", "authorization": f"Bearer {self._api_key}"},
-            timeout=self._timeout,
-        )
-        if not 200 <= res.status_code < 300:
-            raise RuntimeError(f"audit-log/events responded {res.status_code}")
-
-
-def create_helix_audit_reporter(base_url: str, api_key: str, timeout_seconds: float = 5.0, http: Any = None) -> TypedAuditSink:
-    """The reporter behind every Helix-backed trail: posts each recorded event
-    to ``POST /v1/audit-log/events`` with the key as a bearer token. A non-2xx
-    answer raises RuntimeError (the trail's record fails; the gate reports it
-    through ``on_audit_error`` and the tool call goes on)."""
-    return _HelixAuditReporter(base_url, api_key, timeout_seconds, http)
-
-
 def create_mcp_audit_trail(
     reporter: TypedAuditSink,
     service_did: Optional[str] = None,
@@ -551,29 +518,6 @@ def create_mcp_audit_trail(
     )
 
 
-def create_helix_audit_sink(
-    base_url: str,
-    api_key: str,
-    service_did: Optional[str] = None,
-    timeout_seconds: float = 5.0,
-    http: Any = None,
-    source_id: Optional[str] = None,
-    include_tool_names: bool = False,
-) -> AuditSink:
-    """The middleware's ``audit_sink`` backed by the HelixID API: a trail whose
-    reporter posts every typed event to ``POST /v1/audit-log/events``, with
-    the legacy decision translated by ``McpAuditTrail.tool_audit_sink()``.
-    ``service_did`` (this server's DID) is the producer and is required. For
-    the call lifecycle events too, build the trail yourself with
-    ``create_mcp_audit_trail(create_helix_audit_reporter(...), service_did)``."""
-    return create_mcp_audit_trail(
-        create_helix_audit_reporter(base_url, api_key, timeout_seconds=timeout_seconds, http=http),
-        service_did=service_did,
-        source_id=source_id,
-        include_tool_names=include_tool_names,
-    ).tool_audit_sink()
-
-
 __all__: List[str] = [
     "AuditContext",
     "AuditSink",
@@ -582,8 +526,6 @@ __all__: List[str] = [
     "OAUTH_SUBJECT_KEY_ID",
     "ToolAuditEvent",
     "ToolCallAudit",
-    "create_helix_audit_reporter",
-    "create_helix_audit_sink",
     "create_mcp_audit_trail",
     "current_tool_call",
 ]

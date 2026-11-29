@@ -404,28 +404,26 @@ def test_refuses_every_refused_chain_and_status_fixture_with_its_reasons_and_nev
     assert lookups == []
 
 
-def test_the_helix_audit_sink_records_a_kyaos_caller_at_its_level_and_refuses_an_error_answer() -> None:
-    from helix_mcp_middleware import create_helix_audit_sink
-
-    posted: List[Dict[str, Any]] = []
-
-    class Http:
-        def __init__(self, status: int) -> None:
-            self.status = status
-
-        def post(self, url: str, **kwargs: Any) -> Any:
-            posted.append(json.loads(kwargs["data"]))
-            return type("Res", (), {"status_code": self.status})()
+def test_the_trails_sink_records_a_kyaos_caller_at_its_level_and_lets_a_failed_write_propagate() -> None:
+    from helix_mcp_middleware import create_mcp_audit_trail
+    from helix_sdk.audit import MemoryAuditSink
 
     # A-1's typed trail over F-2's caller: proof.verified at the derived level (_CACHED: not every status read live).
-    sink = create_helix_audit_sink("http://api.test", "hak", service_did="did:web:svc", http=Http(201))
+    memory = MemoryAuditSink()
+    sink = create_mcp_audit_trail(memory, "did:web:svc").tool_audit_sink()
     sink({"event": "AUTHZ_GRANTED", "result": "allowed", "timestamp": "t", "authMethod": "kyaos", "agentDid": "did:key:z6Mkagent", "level": "L3", "fresh": False, "effectiveScopes": ["orders:read"]})
+    posted = memory.events
     assert [event["eventType"] for event in posted] == ["proof.verified", "authorization.approved"]
     assert posted[0]["details"]["verificationCode"] == "KYAOS_PROOF_L3_CACHED"
     assert posted[0]["actor"] == {"kind": "pairwise_did", "did": "did:key:z6Mkagent"}
     assert posted[1]["authorization"] == {"source": "delegation", "decision": "allowed"}
+
+    class Refusing:
+        def append(self, entry: Any) -> None:
+            raise RuntimeError("responded 500")
+
     with pytest.raises(RuntimeError, match="500"):
-        create_helix_audit_sink("http://api.test", "hak", service_did="did:web:svc", http=Http(500))(
+        create_mcp_audit_trail(Refusing(), "did:web:svc").tool_audit_sink()(
             {"event": "AUTHZ_GRANTED", "result": "allowed", "timestamp": "t", "authMethod": "kyaos", "agentDid": "did:key:z6Mk", "effectiveScopes": []}
         )
 

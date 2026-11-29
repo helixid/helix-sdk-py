@@ -46,10 +46,6 @@ def _derive_key(passphrase: str, salt: bytes) -> bytes:
     return kdf.derive(passphrase.encode("utf-8"))
 
 
-def _is_delegation_grant_vc(vc: Dict[str, Any]) -> bool:
-    return isinstance(vc.get("type"), list) and "DelegationGrantCredential" in vc["type"]
-
-
 @dataclass
 class WalletCredential:
     vc_id: str
@@ -117,9 +113,6 @@ class AgentWallet:
     wallet_credentials: List[WalletCredential] = field(default_factory=list)
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
-    # The wallet's audit source (helix_sdk.audit.AuditTrail), built on first
-    # use: one source sequence per wallet instance.
-    _audit_trail: Optional[Any] = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.private_key_hex:
@@ -225,6 +218,13 @@ class AgentWallet:
 
     @classmethod
     def load(cls, wallet_path: str, passphrase: str, client: Optional[HelixClient] = None) -> "AgentWallet":
+        """Loads an existing wallet file -- an issuer/SP wallet written by
+        `helix did create`, not an agent's. An agent that holds its own key
+        keeps it where `helix init` put it and signs through `EnvSigner`; an
+        agent with a Helix-held key signs through `HelixCustodialSigner`.
+
+        `client` is optional and only used by the DID methods (`create_did`,
+        service endpoints, deactivation)."""
         stored = json.loads(Path(wallet_path).read_text(encoding="utf-8"))
         private_key_hex = cls._decrypt(passphrase, stored)
         return cls(
@@ -252,50 +252,6 @@ class AgentWallet:
         self.wallet_credentials.append(WalletCredential.from_vc(vc["id"], vc))
         if self.wallet_path and self.passphrase:
             self.save(self.wallet_path)
-        self._record_consent_grant(vc)
-
-    def _record_consent_grant(self, vc: Dict[str, Any]) -> None:
-        """Records a typed ``consent.approved`` event (helix_sdk.audit) when
-        the credential just stored is an SP-issued delegation grant. Swallows
-        everything: a wallet with no client, a down API, or an unexpected
-        shape must all leave the stored credential untouched."""
-        if self.client is None or not _is_delegation_grant_vc(vc):
-            return
-        try:
-            from .audit import AUDIT_BINDING_MCP, AuditTrail, pairwise_did, public_did
-
-            subject = vc["credentialSubject"]
-            agent_did = subject["id"]
-            producer = pairwise_did(agent_did)
-            # One audit source per wallet instance, built on first use, so
-            # its consent events share one sequence and chain (as in the JS wallet).
-            trail = self._audit_trail
-            if trail is None:
-                trail = AuditTrail(
-                    sink=self.client.audit_sink(),
-                    source_id=f"helix-sdk-py:{agent_did}",
-                    producer=producer,
-                    tenant_ref=producer,
-                    binding=AUDIT_BINDING_MCP,
-                )
-                self._audit_trail = trail
-            issuer = vc.get("issuer")
-            if isinstance(issuer, dict):
-                issuer = issuer.get("id")
-            user_did = subject.get("userDid")
-            trail.record(
-                {
-                    "eventType": "consent.approved",
-                    "actor": pairwise_did(agent_did),
-                    "responsibleParty": public_did(user_did) if isinstance(user_did, str) else None,
-                    "resource": public_did(issuer) if isinstance(issuer, str) else None,
-                    "action": {"category": "consent"},
-                    "outcome": "succeeded",
-                    "details": {"family": "consent", "phase": "approved", "consentRef": vc["id"]},
-                }
-            )
-        except Exception:  # noqa: BLE001
-            pass
 
     def select_grant(self, issuer_did: str, user_did: str) -> Optional[WalletCredential]:
         """Selects the most recent DelegationGrantCredential issued by the

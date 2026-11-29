@@ -7,28 +7,37 @@
 semantics), the Python twin of helix-sdk-js ``src/audit/delivery.ts``, as the
 ``AuditSink`` behind an ``AuditTrail``:
 
-- ``required`` (default): the recorder's signed receipt is obtained before
-  the record returns; a failure raises (AAP-2).
+- ``best-effort`` (default; Harish, 2026-11-28): an append is attempted; a
+  write the recorder did not accept is logged as a warning and the caller
+  goes on (AAP-1 only).
+- ``required``: the fail-closed mode. The recorder's signed receipt is
+  obtained before the record returns; a failure raises, so a tool call whose
+  audit could not be written does not run (AAP-2).
 - ``buffered``: the item is acknowledged by a durable outbox and delivered by
-  ``flush()`` / ``start()``; an ephemeral outbox is refused at construction.
-- ``best-effort``: refused unless ``accept_aap1=True``; failures are only
-  reported (AAP-1, capture only).
+  ``flush()`` / ``start()``; an ephemeral outbox is refused at construction
+  (AAP-2, pending until delivered).
 
 The producer never sets time, sequence, epoch or signature: it submits the
 frozen event and checks that the receipt binds it."""
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Set
+from typing import Any, Callable, Dict, Optional, Set
 
 from .outbox import audit_outbox_item_key, AuditOutboxItem
 from .recorder import AuditRecorderClient, AuditRecorderSubmission, SignedAuditEntry, assert_entry_binds_submission
 from .types import AuditProducerEvent, AuditTrailEntry
 
 AUDIT_DELIVERY_MODES = ("required", "buffered", "best-effort")
+#: The mode a sink runs in when none is named: warn and go on.
+DEFAULT_AUDIT_DELIVERY = "best-effort"
+
+#: At most one warning per sink in this many milliseconds; the ones held back are counted in the next.
+AUDIT_WARNING_INTERVAL_MS = 30_000
 
 
 class AuditDeliveryConfigError(ValueError):
@@ -45,27 +54,74 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def audit_failure_reason(error: Any) -> str:
+    """Why a delivery failed, in one line: the error's message and, when it has one, its cause's."""
+    message = str(error)
+    cause = getattr(error, "__cause__", None) if isinstance(error, BaseException) else None
+    detail = str(cause) if isinstance(cause, BaseException) else None
+    return f"{message}: {detail}" if detail is not None and detail != "" and detail not in message else message
+
+
+def _warn_on_stderr(line: str) -> None:
+    print(line, file=sys.stderr)
+
+
+def audit_failure_warner(
+    warn: Optional[Callable[[str], None]] = None,
+    clock: Optional[Callable[[], int]] = None,
+    label: Optional[str] = None,
+) -> Callable[[Any], None]:
+    """The default ``on_delivery_failure``: ``HelixID: audit write failed: <reason>``
+    on ``warn`` (default: standard error), at most once per
+    ``AUDIT_WARNING_INTERVAL_MS``. ``clock`` answers in milliseconds."""
+    write = warn or _warn_on_stderr
+    now_ms = clock or _now_ms
+    state: Dict[str, Any] = {"last": None, "held": 0}
+    lock = threading.Lock()
+
+    def warner(error: Any) -> None:
+        with lock:
+            now = now_ms()
+            if state["last"] is not None and now - state["last"] < AUDIT_WARNING_INTERVAL_MS:
+                state["held"] += 1
+                return
+            more = f" ({state['held']} more since the last warning)" if state["held"] > 0 else ""
+            state["last"] = now
+            state["held"] = 0
+        write(f"HelixID: audit write failed{f' ({label})' if label is not None else ''}: {audit_failure_reason(error)}{more}")
+
+    return warner
+
+
 class AuditDeliverySink:
-    """Delivers each recorded event to the authoritative recorder under the configured mode."""
+    """Delivers each recorded event to the authoritative recorder under the
+    configured mode. In ``best-effort`` mode (the default) ``append`` returns
+    either way and a failure is a warning; in ``required`` mode it returns the
+    signed entry and raises when it could not be obtained; in ``buffered``
+    mode it returns once the outbox holds the item (``flush()`` / ``start()``
+    deliver it).
+
+    ``on_delivery_failure`` is called when a delivery failed (every mode; in
+    ``required`` the record also raises). Default in ``best-effort``: a
+    warning on standard error (``audit_failure_warner``)."""
 
     def __init__(
         self,
         recorder: AuditRecorderClient,
-        delivery: str = "required",
+        delivery: Optional[str] = None,
         outbox: Any = None,
-        accept_aap1: bool = False,
         ledger_id: Optional[str] = None,
         expected_ledger_epoch_id: Optional[str] = None,
         clock: Optional[Callable[[], int]] = None,
         on_delivery_failure: Optional[Callable[[BaseException, AuditProducerEvent], None]] = None,
         on_acknowledgement_failure: Optional[Callable[[BaseException, AuditProducerEvent], None]] = None,
     ) -> None:
+        if delivery is None:
+            delivery = DEFAULT_AUDIT_DELIVERY
         if delivery not in AUDIT_DELIVERY_MODES:
             raise AuditDeliveryConfigError(f"Unknown audit delivery mode {delivery!r}; use required, buffered or best-effort")
         if delivery == "buffered" and getattr(outbox, "durability", None) != "durable":
             raise AuditDeliveryConfigError("Buffered audit delivery requires a durable outbox; an ephemeral outbox is refused")
-        if delivery == "best-effort" and accept_aap1 is not True:
-            raise AuditDeliveryConfigError("Best-effort audit delivery is AAP-1 only; set accept_aap1 to accept that explicitly")
         self.delivery = delivery
         self.profile = "AAP-1" if delivery == "best-effort" else "AAP-2"
         self._recorder = recorder
@@ -73,7 +129,10 @@ class AuditDeliverySink:
         self._ledger_id = ledger_id
         self._expected_epoch = expected_ledger_epoch_id
         self._clock = clock or _now_ms
-        self._on_delivery_failure = on_delivery_failure
+        self._on_delivery_failure: Optional[Callable[[Any, AuditProducerEvent], None]] = on_delivery_failure
+        if on_delivery_failure is None and delivery == "best-effort":
+            warner = audit_failure_warner()
+            self._on_delivery_failure = lambda error, _event: warner(error)
         self._on_ack_failure = on_acknowledgement_failure
         self._flush_lock = threading.Lock()
         self._timer: Optional[threading.Event] = None

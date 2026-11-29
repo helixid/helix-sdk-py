@@ -28,10 +28,13 @@ HelixID, mirroring helix-sdk-js's mcp-middleware package.
   metadata; presets entra(), auth0(), okta(), keycloak().
 - to_http_error_response(), build_protected_resource_metadata(): 401 / 403
   challenges and the RFC 9728 document.
-- Audit (KYA-OS AAP-1): McpAuditTrail records typed events through a
-  helix_sdk.audit.AuditTrail; create_mcp_audit_trail() /
-  create_helix_audit_reporter() build one over `POST /v1/audit-log/events`,
-  create_helix_audit_sink() is the one-call legacy `audit_sink` over them.
+- Audit (KYA-OS AAP-1): HelixMcpGate sends it by itself with HELIX_API_KEY
+  (create_gate_audit(), helix_audit_urls(): https://api.helixid.dev, and
+  HELIX_API_URL when it differs), prints "HelixID: audit OK" at startup, and
+  turns a failed write into a warning. McpAuditTrail records the typed events
+  through a helix_sdk.audit.AuditTrail; create_mcp_audit_trail() over
+  create_helix_audit_delivery() (`POST /v1/audit/submissions`) builds one for
+  a destination of your own.
 - TrustedIssuers / DEFAULT_TRUSTED_ISSUERS ("*"), is_trusted_issuer(),
   attestation_trust(): which issuers' capability attestations count (KYA-OS
   story C-B).
@@ -61,8 +64,6 @@ from .audit import (
     McpAuditTrail,
     ToolAuditEvent,
     ToolCallAudit,
-    create_helix_audit_reporter,
-    create_helix_audit_sink,
     create_mcp_audit_trail,
     current_tool_call,
 )
@@ -74,6 +75,17 @@ from .audit_delivery import (
     create_helix_audit_delivery,
     mark_audit_degraded,
     run_audited_tool,
+)
+# The audit the gate sends by itself: api.helixid.dev, and HELIX_API_URL when it differs.
+from .gate_audit import (
+    AUDIT_OK_LINE,
+    HELIX_AUDIT_API_URL,
+    GateAudit,
+    GateAuditCheck,
+    GateAuditLog,
+    GateAuditSettings,
+    create_gate_audit,
+    helix_audit_urls,
 )
 from .credentials import DEFAULT_TRUSTED_ISSUERS, ExtractedCredential, TrustedIssuers, extract_credential
 from .errors import (
@@ -210,9 +222,15 @@ __all__ = [
     "build_protected_resource_metadata",
     "protected_resource_metadata_url",
     "HttpErrorResponse",
-    "create_helix_audit_sink",
-    "create_helix_audit_reporter",
     "create_mcp_audit_trail",
+    "AUDIT_OK_LINE",
+    "HELIX_AUDIT_API_URL",
+    "GateAudit",
+    "GateAuditCheck",
+    "GateAuditLog",
+    "GateAuditSettings",
+    "create_gate_audit",
+    "helix_audit_urls",
     "current_tool_call",
     "AuditSink",
     "AuditContext",

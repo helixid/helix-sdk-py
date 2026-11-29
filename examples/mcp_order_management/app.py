@@ -22,11 +22,12 @@ by typed KYA-OS audit events: `session.established` before the gate, the
 gate's own decision events (`proof.verified` or `proof.rejected` for a
 KYA-OS request proof, `authorization.approved` / `denied`), then `tool.call.started`
 and `tool.call.completed` / `tool.call.failed`, or `tool.call.denied` when
-the gate refused, all under one correlationId. A session that cannot be
-recorded fails the call (a 500) before the gate. Each tool runs through
-``audit_tool_handlers`` (A-2, as the JS sample): under required delivery a
-tool whose intent cannot be recorded does not run and answers
-``audit_delivery_failed``, and an answer whose completion cannot be recorded
+the gate refused, all under one correlationId. A failed audit write is a
+warning and the call runs. Each tool runs through ``audit_tool_handlers``
+(A-2, as the JS sample): with ``required`` delivery a call that cannot be
+recorded does not run (a session that cannot be recorded fails it with a 500
+before the gate, a tool whose intent cannot be recorded answers
+``audit_delivery_failed``), and an answer whose completion cannot be recorded
 is marked degraded (``_meta["org.kya-os/audit"]``).
 
 With `kyaos` set, the same layer runs the KYA-OS session and proof flow (story
@@ -174,7 +175,8 @@ def create_order_app(
             resource=resource,
             authorization_servers=authorization_servers,
             resource_name="Order Management (HelixID sample)",
-            audit=audit,
+            # The host decides: a trail (__main__.py builds the gate's own, so the sample can also audit outbound calls with it), or none.
+            audit=audit if audit is not None else False,
             kyaos=kyaos,
             on_server_error=on_server_error,
         ),

@@ -89,9 +89,10 @@ class MCPMiddlewareOptions:
     """Receives an event for every decision: allowed and refused, for an
     identified caller and for one the gate could not identify (no credential,
     a bad token, a refused proof naming no DID, a replay, ...). Open methods are
-    not audited. See create_helix_audit_sink."""
+    not audited. `HelixMcpGate` sets it by itself; see
+    `McpAuditTrail.tool_audit_sink()` for a sink of your own."""
     on_audit_error: Optional[Callable[[BaseException], None]] = None
-    """Called when `audit_sink` raises. Audit failures never block a tool call."""
+    """Called when `audit_sink` raises; default a warning on standard error. Audit failures never block or fail a tool call."""
     service_did: Optional[str] = None
     """This server's DID: the proof audience, included in audit events; defaults to `expected_target_service`."""
     minimum_level: Optional[str] = None
