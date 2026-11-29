@@ -146,6 +146,13 @@ class LocalVerifierOptions:
     """Milliseconds since the epoch; default the system clock."""
     log: Optional[Callable[[str], Any]] = None
     """Where the default report hook writes; default stderr."""
+    require_link_origin: bool = True
+    """Every link of a carried chain must say who the chain acts on behalf of
+    (``credentialSubject.onBehalfOf``, ``issuerType``); default True. The first
+    link's issuer is then checked against what it says: a user publishes no
+    agent card; an agent that starts a hand-off must not be revoked and must
+    hold every scope it hands on. False reads links without the fields as
+    before (links made before 2026-11-28)."""
 
 
 MiddlewareVerifierOptions = LocalVerifierOptions
@@ -322,6 +329,8 @@ class LocalVerifier:
                 base[name] = value
         if options.allow_own_authority:
             base["allow_own_authority"] = True
+        # On unless switched off: a link that left the fields out would skip the starting-agent check.
+        base["require_link_origin"] = options.require_link_origin is not False
         self.allow_own_authority = options.allow_own_authority
         self._has_catalog = options.catalog is not None
         self._base = base

@@ -94,6 +94,8 @@ def fixture_verifier_options(service_did: Optional[str], env: Optional[Mapping[s
         "resolve_did": resolve_did,
         "fetch_status_list": fetch_status_list,
         "report_verification": lambda entry: None,
+        # The shared fixture chains were written before links named who they act for; the tests of that rule turn it on.
+        "require_link_origin": False,
     }
     return LocalVerifierOptions(**{**defaults, **settings})
 

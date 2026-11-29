@@ -17,6 +17,7 @@ from typing import Any, Dict, List
 
 import pytest
 
+from helix_sdk import kyaos
 from helix_sdk.crypto.jws import EnvSigner
 from helix_sdk.keys import derive_public_key, public_key_to_multibase
 from helix_sdk.verifier import StatusListError, sign_request_proof
@@ -372,6 +373,54 @@ def test_authorises_a_tool_from_attestations_leaf_actions_and_tool_scopes_at_l3(
         "ok": True, "level": "L3", "toolName": "lookup_order", "chainDepth": 2, "serviceDid": service, "reasons": [],
     }
     assert refusal(lambda: mw({"name": "refund_order", "input": {}, "_meta": proof_meta(signer, service, "refund_order", {}, chain)})).code == "INSUFFICIENT_SCOPE"
+
+
+@needs_fixtures
+def test_by_default_refuses_a_chain_whose_links_do_not_say_who_they_act_for_and_passes_one_that_does() -> None:
+    env = load_environment()
+
+    def did(name: str) -> str:
+        return env["keys"][name]["did"]  # type: ignore[no-any-return]
+
+    service, signer, chain = did("service"), fixture_signer(env, "agent"), valid_chain()
+    cards = {did("agent"): env["cards"]["attested"]}
+    fixture_root, fixture_leaf = chain
+
+    def call(carried: Any) -> Dict[str, Any]:
+        return {"name": "lookup_order", "input": {"orderId": "ORD-1001"}, "_meta": proof_meta(signer, service, "lookup_order", {"orderId": "ORD-1001"}, carried)}
+
+    # Left unset, the rule is the gate's own default (the fixture helper turns it off for the shared chains).
+    assert LocalVerifierOptions().require_link_origin is True
+    strict = gate(verifier=create_local_verifier(fixture_verifier_options(service, env=env, cards=cards, require_link_origin=None)), tool_scopes={"lookup_order": ["read:orders"]})
+    bare = refusal(lambda: strict(call(chain)))
+    assert (bare.code, list(bare.reasons)) == ("PROOF_INVALID", ["link_origin_mismatch", "link_origin_mismatch"])
+
+    common: Dict[str, Any] = {"invocation_target": service, "valid_until": "2026-12-01T00:00:00Z", "proof_created": "2026-05-01T00:00:00Z"}
+    root = kyaos.build_delegation_hop(
+        fixture_signer(env, "owner"),
+        **common,
+        invoker=did("parent"),
+        parent_capability=service,
+        allowed_action=["read:orders", "write:orders"],
+        status_entry=fixture_root["credentialStatus"],
+        on_behalf_of=did("owner"),
+        issuer_type="user",
+    )
+    leaf = kyaos.build_delegation_hop(
+        fixture_signer(env, "parent"),
+        **common,
+        invoker=did("agent"),
+        parent_capability=root["id"],
+        allowed_action=["read:orders"],
+        status_entry=fixture_leaf["credentialStatus"],
+        on_behalf_of=did("owner"),
+        issuer_type="agent",
+    )
+    caller = strict.authorize(call([root, leaf]))
+    assert (caller.auth_method, caller.agent_did, caller.level, caller.scopes) == ("kyaos", did("agent"), "L3", ["read:orders"])
+    # Switched off, the gate reads the older chain as before.
+    lenient = gate(verifier=create_local_verifier(fixture_verifier_options(service, env=env, cards=cards, require_link_origin=False)), tool_scopes={"lookup_order": ["read:orders"]})
+    assert lenient.authorize(call(chain)).level == "L3"
 
 
 @needs_fixtures

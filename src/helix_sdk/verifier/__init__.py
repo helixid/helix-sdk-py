@@ -118,7 +118,7 @@ from .verify_request_proof import (
     RequestProofVerification,
     verify_request_proof,
 )
-from ..credentials import derive_conformance_level
+from ..credentials import LINK_ISSUER_TYPES, derive_conformance_level, link_origin_problems
 from .verify import (
     ChainSummary,
     MemoryNonceStore,
@@ -140,6 +140,8 @@ __all__ = [
     "RequestProofSeams",
     "RequestProofVerification",
     "derive_conformance_level",
+    "LINK_ISSUER_TYPES",
+    "link_origin_problems",
     "verify_request_proof",
     "CapabilityCheck",
     "ChainRevocationResult",
