@@ -16,10 +16,12 @@ status checks are API calls made through HelixClient. The Helix VP is gone
 (kyaos.with_request_proof), and a service verifies it in-process
 (helix_sdk.verifier.verify, or helix_mcp_middleware).
 
-Agent self-custody has been retired: onboarding (HelixClient.onboard_agent())
-is server-side keygen now, no local keypair, no wallet file. AgentWallet and
-its encrypted-file load()/save() remain for other actors' key storage (e.g.
-an issuer's own key material), not for agent onboarding.
+An agent signs with a key Helix holds (HelixCustodialSigner, the default) or
+with one it holds itself (EnvSigner, after `helix init` / `helix-custody
+init`). HelixClient.onboard_agent() is the legacy enrolment route, with
+server-side keygen. AgentWallet and its encrypted-file load()/save() remain
+for other actors' key storage (e.g. an issuer's own key material), not for
+agent onboarding.
 """
 
 from __future__ import annotations

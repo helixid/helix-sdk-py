@@ -36,23 +36,90 @@ guides, and reference. This README covers only what is specific to this reposito
 
 ---
 
-## Status: v0.1.1, early
-
-This is the first release. Core local-signing primitives and the full
-`HelixClient` API surface are implemented and tested; a few areas are
-still gaps -- see [Known gaps](#known-gaps) below.
-
 ## Install
 
 ```bash
 pip install helixid-sdk-py
 ```
 
-Or from source:
+A service that verifies calls also installs the gate:
+
+```bash
+pip install "helixid-sdk-py[mcp-middleware]"
+```
+
+Python `>=3.9` (the gate's `mcp` extra needs 3.10+). Or from source:
 
 ```bash
 pip install -e .
 ```
+
+## Quick example
+
+An agent signs every MCP request it sends. The proof is bound to that
+request's body and to the service's DID, and lives 60 seconds at most.
+
+By default Helix holds the agent's key, so the agent asks Helix to sign
+(`HelixCustodialSigner`). There is no private key on your side:
+
+```python
+import os, uuid, requests
+from helix_sdk import HelixCustodialSigner, kyaos
+
+signer = HelixCustodialSigner(
+    os.environ["AGENT_DID"], api_url="https://api.helixid.dev", api_key=os.environ["HELIX_API_KEY"],
+)
+signed = kyaos.with_request_proof(
+    {"name": "search_books", "arguments": {"query": "dune"}},
+    signer,
+    audience=os.environ["TARGET_SERVICE"],
+)
+reply = requests.post(
+    "https://your-server.example/mcp",
+    json={"jsonrpc": "2.0", "id": uuid.uuid4().hex, **signed},
+    headers={"accept": "application/json, text/event-stream"},
+    timeout=30,
+)
+```
+
+`AGENT_DID` is the agent's DID, from the console when you created the agent;
+`HELIX_API_KEY` is this agent's API key; `TARGET_SERVICE` is the service's
+DID. Pass `chain=hops` to carry a delegation chain (root to leaf) beside the
+proof.
+
+### If you hold your own key
+
+Create the agent with `helix init` (`helix-custody init` on a Python-only
+host; the key is generated on your machine and only its public half is sent),
+then sign with `EnvSigner`. Nothing else changes:
+
+```python
+import os
+from helix_sdk import EnvSigner, kyaos
+
+# Reads the private key from HELIX_SIGNING_KEY at each sign() call.
+signer = EnvSigner(os.environ["AGENT_DID"])
+signed = kyaos.with_request_proof(call, signer, audience=os.environ["TARGET_SERVICE"])
+```
+
+### The service
+
+The service side is one line, `HelixMcpGate` in `helix_mcp_middleware`. It
+verifies each call in-process and sends audit by itself:
+
+```python
+from helix_mcp_middleware import HelixMcpGate, LocalVerifierOptions
+
+app = HelixMcpGate(
+    mcp_app,  # the MCP Streamable HTTP app
+    resource="https://orders.example.com/mcp",
+    verifier=LocalVerifierOptions(service_did="did:web:orders.example.com"),
+    tool_scopes={"lookup_order": ["orders:read"]},
+    tools={"lookup_order": {"minimum_level": "L2"}},  # default L3
+)
+```
+
+`examples/request_proof_demo.py` runs the sign / verify / replay / tamper cycle offline.
 
 ## Cross-language parity
 
@@ -107,10 +174,12 @@ the detached JWS, the `cnf` fusion (`L3` with a token `cnf`, `L3-minus` without)
   and exposes `status_cache`. Options: `status_cache` (a `StatusCache`, or a dict of its options), `status_list_issuers`,
   `check_revocation`. The default fetch is `create_resolution_fetch`: https only, a host written as an IP must be public
   unicast, same-origin redirects, 5 s, 1 MiB. Pass your SafeFetch as `fetch` to pin the connection too.
-- An agent card's own `revocation` entry is read too (SPEC-ENTITY-CARD section 10.3), with the card's DID as the
-  default keeper: a set bit refuses the call (`status_revoked`), a list the card's DID does not keep with no
-  `status_list_issuers` binding for its URL refuses it (`status_list_mismatch`). A HelixID-hosted agent's entry is on
-  the Helix issuer's list, so bind that exact URL to the Helix issuer (not its origin: per-issuer lists share it).
+- An agent card's own `revocation` entry is read too (SPEC-ENTITY-CARD section 10.3): a set bit refuses the call
+  (`status_revoked`). The entry is the agent's identity credential's, which the agent's account issues, so the list must
+  be signed by the `controller` the agent's DID document names (its account's DID), or by the agent's own DID when the
+  document names no controller; any other signer refuses the call (`status_list_mismatch`). A HelixID-hosted agent needs
+  no configuration here: its document names its account, and the account signs the list.
+  (`helix_sdk.verifier.card_list_issuers` is that rule; a `status_list_issuers` binding you configure still decides first.)
 - `RedisStatusCacheStore` shares the cache between instances (any client with redis-py's `get`/`set(px=)`/`delete`/`incr`).
 - `RevocationSignalClient` / `create_revocation_signal_client(verifier, trusted_issuers, ...)` receive Helix's SETs:
   over SSE by default (one outbound connection on a background thread, reconnecting with backoff and `Last-Event-ID`),
@@ -123,8 +192,6 @@ from helix_mcp_middleware import RedisStatusCacheStore, create_local_verifier, c
 
 verifier = create_local_verifier(
     service_did="did:web:mcp.example.com",
-    # A HelixID-hosted agent's card names its revocation entry on the Helix issuer's list (section 10.3).
-    status_list_issuers={"did:web:api.helixid.example": ["https://api.helixid.example/v1/status-list/helix-status-list-1"]},
     status_cache={"store": RedisStatusCacheStore(redis.Redis()), "status_cache_ttl": 300, "high_privilege_scopes": ["orders:admin"]},
 )
 signals = create_revocation_signal_client(
@@ -138,7 +205,7 @@ signals.start()  # or mount signals.asgi_webhook() at the URL registered with He
 
 ## Packages in this repo
 
-- **`helix_sdk`** -- core SDK (see Quick example below).
+- **`helix_sdk`** -- core SDK (see Quick example above).
 - **`helix_mcp_middleware`** -- Model Context Protocol integration, the same
   Phase 1 surface as `@helixid/mcp-middleware`:
   `helixid_mcp_middleware()` / `async_helixid_mcp_middleware()` gate every
@@ -153,14 +220,16 @@ signals.start()  # or mount signals.asgi_webhook() at the URL registered with He
   helix-sdk-js's `helixMcpGate`), is an ASGI middleware in front of the MCP
   Streamable HTTP app (`mcp` 2.x `MCPServer.streamable_http_app(stateless_http=True,
   json_response=True)`):
-  `app = HelixMcpGate(mcp_app, resource=..., verifier=..., tool_scopes=..., audit=..., kyaos=...)`,
+  `app = HelixMcpGate(mcp_app, resource=..., verifier=..., tool_scopes=..., kyaos=...)`,
   or `app.add_middleware(HelixMcpGate, resource=..., ...)` on Starlette/FastAPI.
   It serves the RFC 9728 metadata and reads each POST to the MCP path. It
   passes every request through the gate and answers refusals with 401 / 403 / 400
   and `WWW-Authenticate` (503 with `Retry-After` when an authorization server is
   down). It runs the KYA-OS handshake, sessions, `needs_authorization` and the
   response proof, and runs the call in the caller's delegation context and
-  audit call. It builds the verifier's replay store from `KYAOS_NONCE_STORE`
+  audit call. Leave `audit` out and it sends audit by itself with
+  `HELIX_API_KEY` (see [Audit](#audit-the-gate-sends-it-by-itself)); or pass
+  settings, a trail of your own, or `False`. It builds the verifier's replay store from `KYAOS_NONCE_STORE`
   when you give `LocalVerifierOptions` without one. Then it replays the body to
   the app behind it. The handshake tool reads the agent its credential
   identified at `request.state.helix_mcp_authenticated_agent_did`
@@ -186,21 +255,23 @@ signals.start()  # or mount signals.asgi_webhook() at the URL registered with He
   tools; then `minimum_level` (default `L3`), `tools[name]["minimum_level"]`
   and `l3_minus_satisfies_l3` set the Card level each tool demands (story
   C-C; a call below it raises `LevelError`, 401 `insufficient_user_authentication`
-  with `derivedLevel` / `requiredLevel`); every decision goes to `audit_sink`
-  (`create_helix_audit_sink()` writes to the HelixID audit log). Since KYA-OS
-  story A-1 the log holds typed producer events (AAP-1 Recorded): each
-  decision of a KYA-OS caller becomes `proof.verified` (verification code
+  with `derivedLevel` / `requiredLevel`); every decision goes to `audit_sink`,
+  which `HelixMcpGate` sets by itself. A failing sink never blocks a call: it
+  is a warning on standard error (or `on_audit_error`'s to handle). The audit
+  log holds typed producer events (KYA-OS AAP-1). A trail's
+  `tool_audit_sink()` records each decision as typed events: a KYA-OS caller
+  becomes `proof.verified` (verification code
   `KYAOS_PROOF_<level>`, `_CACHED` when a status was not read live; story C-C
   writes an L3 on an unfused proof as `L3_MINUS` and adds `_CNF_UNFUSED` for
   the `cnf` diagnostic) then `authorization.approved` / `authorization.denied`
   (reason `proof_level_insufficient` for a level refusal), a refused request
-  proof `proof.rejected` by its first reason code, strictly validated,
-  sequenced per source with `previousSourceEventDigest`, digested and posted
-  to `POST /v1/audit-log/events`. For a tool call's whole lifecycle build an
-  `McpAuditTrail` with `create_mcp_audit_trail(create_helix_audit_reporter(url,
-  key), service_did)`, pass `audit.tool_audit_sink()` as `audit_sink`, and
-  wrap each call in `with audit.begin_tool_call(tool_name)`,
-  as `examples/mcp_order_management` does. No event holds tool arguments, a
+  proof `proof.rejected` by its first reason code, an OAuth caller the
+  authorization event alone; each strictly validated, sequenced per source
+  with `previousSourceEventDigest` and digested. The gate also records the
+  lifecycle of each tool call (`session.established`, then
+  `tool.call.started` / `completed` / `failed` through
+  `audit_tool_handlers(server)`, or `tool.call.denied`, under one correlation
+  id), as `examples/mcp_order_management` does. No event holds tool arguments, a
   response, a token or a credential; an OAuth subject is a keyed commitment; tool
   names only with `include_tool_names=True`. The typed events themselves
   (`AuditTrail`, the strict validator, digests, SPEC 7.8 references, the
@@ -213,7 +284,7 @@ signals.start()  # or mount signals.asgi_webhook() at the URL registered with He
   the 401 / 403 challenges and the RFC 9728 document. A runnable server is in
   [`examples/mcp_order_management`](examples/mcp_order_management).
   Install with the `mcp-middleware` extra:
-  `pip install helixid-sdk-py[mcp-middleware]`.
+  `pip install "helixid-sdk-py[mcp-middleware]"`.
 - **`helix_langchain`** -- LangChain integration:
   `helix_id_tool_wrapper(tool, signer=..., audience=..., chain=...)` runs the
   tool with the agent's Signer, and inside it `sign_current_request(request)`
@@ -226,64 +297,38 @@ signals.start()  # or mount signals.asgi_webhook() at the URL registered with He
 
 Install everything at once with `pip install helixid-sdk-py[all]`.
 
-### Audit delivery to the recorder (KYA-OS A-2, AAP-2 Chained)
+## Audit: the gate sends it by itself
 
-Audit events go to the HelixID recorder (`POST /v1/audit/submissions`), which
-assigns sequence, epoch, predecessor and time and signs a receipt. The server
-never chooses any of those. The same surface as `@helixid/mcp-middleware`:
+Set `HELIX_API_KEY` (this service's API key, from the console) in the service's environment. There is nothing else to set up.
+
+- Audit goes to `https://api.helixid.dev`, always.
+- When `HELIX_API_URL` is set to a different address (a self-hosted Helix server), audit goes there too, with the same key. When both are the same address there is one logger.
+- `DEFAULT_HELIX_API_URL` replaces `https://api.helixid.dev`, for local testing and development. It is used as written.
+- At startup the gate asks each address whether this key may write audit for this service and prints `HelixID: audit OK`, or the exact reason it is not (`HELIX_API_KEY is not set`, the address could not be reached, the key was refused, the key is another service's). `gate.audit_ready` (a `concurrent.futures.Future`) holds the result, one `GateAuditCheck` per address; the check runs on a background thread and never delays or stops start-up.
+- A write that fails is a warning on standard error, `HelixID: audit write failed: <reason>` (at most one line per 30 s). The tool call still runs.
+
+Events go to the HelixID recorder (`POST /v1/audit/submissions`), which assigns sequence, epoch, predecessor and time and signs a receipt. The server never chooses any of those.
+
+To change the defaults, pass `audit` settings to the gate (a dict or a `GateAuditSettings`: `include_tool_names`, `delivery`, `outbox_dir`, `source_id`, `timeout_seconds`, `startup_check`, `log`); pass `audit=False` for no audit, or an `McpAuditTrail` of your own to send it somewhere else:
 
 ```python
-audit = create_mcp_audit_trail(
-    create_helix_audit_delivery(base_url, api_key, delivery="required"),
-    service_did,
-)
-audit_tool_handlers(server)  # a FastMCP server, before its tools are registered
-with audit.begin_tool_call(tool_name, credential=vp):
-    ...  # each tool runs audited under this call
+app = HelixMcpGate(mcp_app, resource=resource, verifier=verifier, tool_scopes=tool_scopes, audit={"include_tool_names": True})
+audit_tool_handlers(server)  # the MCPServer, before its tools are registered: each tool records its own started / completed
 ```
 
-| `delivery` | What it means |
+| `audit["delivery"]` | What it means |
 |---|---|
-| `required` (default) | The intent's signed receipt is obtained before the handler runs; if it cannot be, the call answers `audit_delivery_failed` and the handler does not run. If the terminal append fails after the handler ran, the result is marked `_meta["org.kya-os/audit"] = {"status": "degraded", "reason": ...}` with `isError`. |
-| `buffered` | Events go to a durable outbox (`outbox_dir`) keyed by `(sourceId, eventId)` and are delivered in the background, in order per source; the outbox survives a restart. An ephemeral outbox is refused at startup. |
-| `best-effort` | Refused unless `accept_aap1=True`: delivery is attempted and failures are only reported (AAP-1, capture only). |
+| `best-effort` (default) | Delivery is attempted before the call goes on; a failure is a warning and the call runs. |
+| `required` | Fail closed. The intent's signed receipt is obtained before the handler runs; if it cannot be, the call answers `audit_delivery_failed` and the handler does not run. If the terminal append fails after the handler ran, the result is marked `_meta["org.kya-os/audit"] = {"status": "degraded", "reason": ...}` with `isError`. |
+| `buffered` | Events go to a durable outbox (`audit["outbox_dir"]`) keyed by `(sourceId, eventId)` and are delivered in the background, in order per source; the outbox survives a restart. |
 
-The tenant is the producer (the service DID) unless `tenant_ref` says
-otherwise; each tenant DID has its own ledger. `audit_tool_handlers` takes the
-call explicitly, as the JS one does, or uses the tool call
-`begin_tool_call` opened in the current context, since a Python server is
-usually built once. `run_audited_tool` / `async_run_audited_tool` wrap a
-single handler. `HelixClient.get_audit_log(cursor=...)` reads the log one
-page at a time (`{"items": [...], "nextCursor": ...}`). The order-management
-sample reads `AUDIT_DELIVERY`, `AUDIT_OUTBOX_DIR` and `AUDIT_ACCEPT_AAP1`.
-
-## Quick example
-
-```python
-from helix_sdk import kyaos
-
-# The agent: its own key, read from HELIX_SIGNING_KEY at each signature.
-signer = kyaos.EnvSigner("did:web:agent.example.com")
-request = kyaos.with_request_proof(
-    {"name": "lookup_order", "arguments": {"orderId": "ORD-1001"}},
-    signer,
-    audience="did:web:orders.example.com",  # the service's DID, from its Entity Card
-    chain=hops,                              # the delegation chain, root to leaf
-)
-# send request["params"] as the MCP tools/call params
-
-# The service: helix_mcp_middleware verifies it in-process.
-from helix_mcp_middleware import LocalVerifierOptions, MCPMiddlewareOptions, helixid_mcp_middleware
-
-gate = helixid_mcp_middleware(MCPMiddlewareOptions(
-    verifier=LocalVerifierOptions(service_did="did:web:orders.example.com"),
-    tool_scopes={"lookup_order": ["orders:read"]},
-    tools={"lookup_order": {"minimum_level": "L2"}},  # default L3
-))
-caller = gate.authorize({"name": name, "input": args, "_meta": params["_meta"], "request": rpc_request})
-```
-
-`examples/request_proof_demo.py` runs the sign / verify / replay / tamper cycle offline.
+`create_gate_audit(service_did=...)` builds the same trail outside the gate (its `check()` prints the startup line), and
+`create_helix_audit_delivery(base_url, api_key)` is one delivery to one address, for a trail you assemble yourself.
+The tenant is the producer (the service DID) unless `tenant_ref` says otherwise; each tenant DID has its own ledger.
+`audit_tool_handlers` takes the call explicitly, as the JS one does, or uses the tool call the gate opened in the
+current context, since a Python server is usually built once. `run_audited_tool` / `async_run_audited_tool` wrap a
+single handler. `HelixClient.get_audit_log(cursor=...)` reads the log one page at a time
+(`{"items": [...], "nextCursor": ...}`). The order-management sample reads `AUDIT_DELIVERY` and `AUDIT_OUTBOX_DIR`.
 
 ## KYA-OS session, replay store and response proof (`helix_mcp_middleware`, story L2-A)
 
@@ -441,8 +486,7 @@ real follow-up work, not something this tooling change did on its own.
 - `tests/test_golden_vectors.py` -- cross-language crypto parity (no network).
 - `tests/test_wallet.py` -- `AgentWallet` encrypted persistence, credential
   storage/queries, and a local-signing round trip. (`delegate()`
-  and its mocked-HTTP tests were removed along with the rest of agent
-  self-custody.)
+  and its mocked-HTTP tests were removed.)
 - `tests/test_mcp_middleware.py` -- the middleware's Phase 1 cases (credentials,
   scopes, JWT / introspection / several issuers / discovery / presets, HTTP
   challenges, audit); `tests/test_mcp_order_management_example.py` runs the

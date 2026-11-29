@@ -7,9 +7,9 @@
 filter_tools_by_scope(), ported from helix-sdk-js's
 langchain/src/scope-filter.ts.
 
-Agent self-custody has been retired -- there is no local wallet file to
-read credentialSubject.privilegeScopes from anymore. list_vcs() already
-returns scopes directly on each summary, so this is one API call.
+The agent's scopes come from the API, not from a local wallet file:
+list_vcs() returns scopes directly on each summary, so this is one API call
+(no need to separately fetch and parse a full VC).
 """
 
 from __future__ import annotations
