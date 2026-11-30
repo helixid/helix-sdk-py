@@ -374,10 +374,10 @@ class HelixCustodyClient:
         """``POST /v1/agents``: name, scopes, keyCustody, didHosting, did, ownerDid,
         expiry, requestedDomains (bare hosts or http(s) URLs, published as
         ``#domain-N`` LinkedDomains entries) and maxDelegationDepth (0 to 5,
-        default 0; kept on Helix's custody record, never on a credential: how
-        many hops may sit below the agent in a chain, enforced on the hops
-        Helix signs, POST /v1/grants and /v1/grants/:id/hops; 0 means the agent
-        cannot delegate), and discoverable (registry v3; default true, the
+        default 0: how many links may sit below the agent in a chain, written
+        into each of its base visas, checked by every verifier and by
+        hand_off, and by Helix on the links it signs; 0 means the agent
+        cannot hand work on), and discoverable (registry v3; default true, the
         Console's "Make discoverable": the agent is listed in the Helix agent
         registry once active), passed as given."""
         _assert_own_did(input)
