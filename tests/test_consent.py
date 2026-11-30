@@ -35,6 +35,7 @@ from helix_sdk.consent import (
     fetch_consent_result,
     find_consent_grants,
     helix_url_of,
+    list_consent_grants,
     unsigned_root_grant,
     verify_consent_hop,
     withdraw_consent,
@@ -316,6 +317,44 @@ def test_find_consent_grants_reads_back_the_live_grants_in_a_request_the_agent_s
     own = FakeHelix({f"POST {HELIX}/v1/consent/grants": lambda body: Response(200, {"grants": [hop(invoker=agent_key.did)]})})
     assert len(find_consent_grants(agent_key.did, SERVICE, agent_key, helix_url=HELIX, service_user_id="u1", http=own)) == 1
     assert verify_jws_by_kid(own.calls[0]["request"], did_key_document, expected_did=agent_key.did)
+
+
+# ── list_consent_grants: what an agent was given, or what a service's user gave at it ──
+
+
+def test_list_consent_grants_signs_as_the_reader_and_keeps_only_grants_naming_it_as_agent_or_service() -> None:
+    mine = hop()
+    other_agent = hop(invoker="did:web:someone:else")
+    # Also one that names the agent and the service but fails the check (it has ended): left out as well.
+    grants = [mine, other_agent, {"not": "a grant"}, None, {"credentialSubject": {"invoker": AGENT}}, hop(valid_for=-5)]
+    helix = FakeHelix({f"POST {HELIX}/v1/consent/grants": lambda body: Response(200, {"grants": grants})})
+    # An agent: everything given to it, or at one service, or one user there.
+    assert [grant["id"] for grant in list_consent_grants(f"{HELIX}/", AGENT_SIGNER, http=helix)] == [mine["id"]]
+    claims = claims_of(helix.calls[0]["request"])
+    assert claims["iss"] == AGENT and claims["aud"] == f"{HELIX}/v1/consent/grants" and "serviceDid" not in claims
+    list_consent_grants(HELIX, AGENT_SIGNER, service_did=SERVICE, service_user_id="u1", http=helix, now=time.time())
+    claims = claims_of(helix.calls[1]["request"])
+    assert claims["serviceDid"] == SERVICE and claims["serviceUserId"] == "u1"
+    assert read_jws_header(helix.calls[1]["request"])["typ"] == CONSENT_LOOKUP_TYP
+    # A service: what its user gave at it, to any agent here (both grants name it as their service).
+    by_service = list_consent_grants(HELIX, SERVICE_SIGNER, service_user_id="u1", agent_did=AGENT, http=helix)
+    assert [grant["id"] for grant in by_service] == [mine["id"], other_agent["id"]]
+    claims = claims_of(helix.calls[2]["request"])
+    assert claims["iss"] == SERVICE and claims["serviceUserId"] == "u1" and claims["agentDid"] == AGENT
+    empty = FakeHelix({f"POST {HELIX}/v1/consent/grants": lambda body: Response(200, {})})
+    assert list_consent_grants(HELIX, AGENT_SIGNER, http=empty) == []
+    refused = FakeHelix({f"POST {HELIX}/v1/consent/grants": lambda body: Response(400, {"error": {"code": "CONSENT_REQUEST_INVALID"}})})
+    with pytest.raises(ConsentFlowError) as error:
+        list_consent_grants(HELIX, SERVICE_SIGNER, http=refused)
+    assert error.value.reason == "consent_lookup_refused" and error.value.helix_code == "CONSENT_REQUEST_INVALID"
+    assert kyaos.consent.list_consent_grants is list_consent_grants
+
+
+def test_the_agent_withdraws_a_grant_on_the_users_word_in_a_request_it_signs() -> None:
+    helix = FakeHelix({f"POST {HELIX}/v1/consent/withdrawals": lambda body: Response(200, {"consentId": "urn:zcap:1", "userDid": USER.did, "revoked": ["urn:zcap:1"]})})
+    assert withdraw_consent(HELIX, AGENT_SIGNER, "urn:zcap:1", http=helix) == {"consentId": "urn:zcap:1", "userDid": USER.did, "revoked": ["urn:zcap:1"]}
+    claims = claims_of(helix.calls[0]["request"])
+    assert claims["iss"] == AGENT and claims["consentId"] == "urn:zcap:1"
 
 
 # ── ConsentGrants: the grants an agent holds, in memory, per user and service ──

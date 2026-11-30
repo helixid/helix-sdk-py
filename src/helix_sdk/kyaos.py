@@ -73,6 +73,7 @@ from .handshake import (
 )
 from . import verifier
 from .credentials import DELEGATION_LINK_CONTEXT, build_delegation_hop, first_link_input
+from .hand_off import LINK_COPY_REQUEST_TYP, STATUS_ENTRY_REQUEST_TYP, HandOffError, hand_off
 from . import consent
 from . import registry
 from .errors import ConsentFlowError
@@ -164,6 +165,8 @@ __all__ = [
     "verifier",
     # one delegation link, built and signed here: the first link of a hand-off is the agent's own
     "DELEGATION_LINK_CONTEXT", "build_delegation_hop", "first_link_input",
+    # a hand-off signed here: the entry on the agent's own list, the link, its own list, the copy Helix keeps
+    "LINK_COPY_REQUEST_TYP", "STATUS_ENTRY_REQUEST_TYP", "HandOffError", "hand_off",
     # needs_authorization and resume (L3-E)
     "DELEGATION_CONTROL_ARGUMENT", "DISPLAY_HINTS", "NEEDS_AUTHORIZATION", "RESUME_CONTROL_ARGUMENT", "ChallengeReasons",
     "HandledChallenge", "NeedsAuthorizationChallenge", "RetriedCall", "find_challenge", "handle_needs_authorization",

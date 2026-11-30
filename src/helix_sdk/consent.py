@@ -27,6 +27,11 @@ renewed: when it ends, or the user withdraws it, the user is asked again. The
 steps on their own: :func:`await_consent_hop` (the grant once the user
 approved, checked by :func:`verify_consent_hop`) and
 :func:`find_consent_grants` (the live grants Helix holds for this agent).
+:func:`withdraw_consent`: the user tells the agent to stop; the agent
+withdraws the grant in a request it signs.
+
+Both sides: :func:`list_consent_grants` lists the grants the signer may read
+(an agent, those given to it; a service, those given at it).
 
 Every request carries a JWS, never key material; signing goes through the
 Signer.
@@ -173,9 +178,10 @@ def create_consent_request(
 
 
 def withdraw_consent(helix_url: str, signer: Signer, consent_id: str, *, http: Optional[Http] = None, now: Optional[float] = None) -> Dict[str, Any]:
-    """Service side: ``POST /v1/consent/withdrawals``. Helix revokes the grant ``consent_id`` names under the user's
-    key. Returns ``{consentId, userDid, revoked}``: the grant withdrawn, and every credential revoked (the grant and
-    each link under it)."""
+    """``POST /v1/consent/withdrawals``: Helix revokes the grant ``consent_id`` names under the user's key. Signed by
+    the service the grant was given at (the user withdrew in its settings) or by the agent it was given to (the user
+    said so in chat): ``signer`` is the Signer of either. Returns ``{consentId, userDid, revoked}``: the grant
+    withdrawn, and every credential revoked (the grant and each link under it)."""
     audience = f"{_trim(helix_url)}/v1/consent/withdrawals"
     response = _post(http, audience, _signed_request({"consentId": consent_id}, signer, CONSENT_WITHDRAWAL_TYP, audience, now))
     answer = _body(response)
@@ -327,6 +333,56 @@ def find_consent_grants(
         try:
             grants.append(verify_consent_hop(candidate, agent_did, service_did, now_s))
         except Exception:  # noqa: BLE001 - not a grant this agent can carry here: left out, as if Helix had not returned it
+            continue
+    return grants
+
+
+def list_consent_grants(
+    helix_url: str,
+    signer: Signer,
+    *,
+    service_did: Optional[str] = None,
+    service_user_id: Optional[str] = None,
+    agent_did: Optional[str] = None,
+    http: Optional[Http] = None,
+    now: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """``POST /v1/consent/grants``: the live grants the signer may read, newest first, each checked like a new one
+    (:func:`verify_consent_hop`) for the agent and service it names; one that fails, or that names neither the
+    signer as its agent nor as its service, is left out.
+
+    ``signer`` says who reads, and so what is returned: an agent's Signer reads grants given to that agent; a
+    service's Signer reads grants its users gave at it. Nobody reads anyone else's.
+
+    - An agent lists what users gave it: ``list_consent_grants(helix_url, signer)``, or at one service
+      (``service_did``), or one user there (``service_user_id``, the service's own id for the user).
+    - A service lists what one of its users gave at it: ``list_consent_grants(helix_url, signer,
+      service_user_id=...)`` (required for a service), or to one agent (``agent_did``). ``service_did`` is not for
+      a service, which reads grants at itself."""
+    now_s = now if now is not None else time.time()
+    audience = f"{_trim(helix_url)}/v1/consent/grants"
+    body: Dict[str, Any] = {}
+    if service_did is not None:
+        body["serviceDid"] = service_did
+    if service_user_id is not None:
+        body["serviceUserId"] = service_user_id
+    if agent_did is not None:
+        body["agentDid"] = agent_did
+    response = _post(http, audience, _signed_request(body, signer, CONSENT_LOOKUP_TYP, audience, now_s))
+    answer = _body(response)
+    if response.status_code >= 300:
+        raise _refusal(ConsentReasons.LOOKUP_REFUSED, "Helix refused the grant listing", response.status_code, answer)
+    found = answer.get("grants") if isinstance(answer, Mapping) else None
+    grants: List[Dict[str, Any]] = []
+    for candidate in found if isinstance(found, list) else []:
+        subject = candidate.get("credentialSubject") if isinstance(candidate, Mapping) else None
+        named_agent = subject.get("invoker") if isinstance(subject, Mapping) else None
+        named_service = subject.get("invocationTarget") if isinstance(subject, Mapping) else None
+        if not isinstance(named_agent, str) or not isinstance(named_service, str) or signer.did not in (named_agent, named_service):
+            continue
+        try:
+            grants.append(verify_consent_hop(candidate, named_agent, named_service, now_s))
+        except Exception:  # noqa: BLE001 - not a grant: left out, as if Helix had not returned it
             continue
     return grants
 
@@ -584,5 +640,5 @@ __all__ = [
     "CONSENT_LOOKUP_TYP", "CONSENT_REQUEST_TYP", "CONSENT_WITHDRAWAL_TYP", "AuthorizationRequired", "CallWithConsentResult",
     "CalledWithConsent", "ConsentGrantKey", "ConsentGrants", "ConsentPrompt", "ConsentReasons", "await_consent_hop",
     "call_with_consent", "consent_result_url", "create_consent_request", "fetch_consent_result", "find_consent_grants",
-    "helix_url_of", "unsigned_root_grant", "verify_consent_hop", "withdraw_consent",
+    "helix_url_of", "list_consent_grants", "unsigned_root_grant", "verify_consent_hop", "withdraw_consent",
 ]
