@@ -12,7 +12,7 @@ holder-of-key proof and the carried chain (C-C), the local verifier (F-2,
 C-C) as ``kyaos.verifier``, the signed needs_authorization challenge and the
 resume retry (L3-E), consent at Helix as ``kyaos.consent`` (L3-H), the Helix agent registry and the
 DID check of a service by its URL as ``kyaos.registry``, and reading a server's ``/.well-known/mcp`` discovery
-document (L1-D).
+document (L1-D), and the signing transport for the official MCP client (``helix_transport``).
 
     from helix_sdk import kyaos
     request = kyaos.create_handshake_request(audience="did:web:mcp.example.com")
@@ -120,6 +120,7 @@ from .response_proof import (
     verify_response_proof,
     wire_json,
 )
+from .transport import TRANSPORT_ERROR_CODE, HelixTransport, TransportError, authorization_required_result, helix_transport, read_answer
 from .errors import NeedsAuthorizationError
 from .needs_authorization import (
     DELEGATION_CONTROL_ARGUMENT,
@@ -178,4 +179,6 @@ __all__ = [
     # discovery: /.well-known/mcp, client side (L1-D)
     "WELL_KNOWN_MCP_INVALID", "WELL_KNOWN_MCP_PATH", "WellKnownMcpError", "WellKnownMcpProblems",
     "fetch_well_known_mcp", "read_well_known_mcp", "well_known_mcp_url",
+    # the signing transport for the official MCP client
+    "TRANSPORT_ERROR_CODE", "HelixTransport", "TransportError", "authorization_required_result", "helix_transport", "read_answer",
 ]

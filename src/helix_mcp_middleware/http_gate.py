@@ -14,7 +14,8 @@ every refusal is audited), answers a refusal with 401 / 403 / 400 and
 when an authorization server is down), runs the KYA-OS session layer when
 ``kyaos`` is set (signing the response proof over the tool's result on its way
 out), runs the call in the caller's delegation context and audit call, and
-replays the body to the app behind it. It serves the RFC 9728 metadata itself.
+replays the body to the app behind it. It serves the RFC 9728 metadata itself,
+and the ``/.well-known/mcp`` discovery document whenever it knows its DID (``well_known``).
 Other methods on the MCP path answer 405 (stateless, JSON responses: every
 message is verified); any other path, and lifespan, go to the app behind it.
 
@@ -46,6 +47,7 @@ from .metadata import build_protected_resource_metadata, protected_resource_meta
 from .middleware import async_helixid_mcp_middleware
 from .types import MCPMiddlewareOptions
 from .verify_locally import LocalVerifierOptions, recorded_by_audit_trail, unrecorded_reporter
+from .well_known import WellKnownMcp, WellKnownMcpConfig, create_well_known_mcp
 
 AUTHENTICATED_AGENT_STATE_KEY = "helix_mcp_authenticated_agent_did"
 """Where the gate leaves, in the ASGI scope's ``state``, the agent a KYA-OS
@@ -92,6 +94,12 @@ class HelixMcpGateOptions(MCPMiddlewareOptions):
     """Take the caller's address from the first ``X-Forwarded-For`` entry (only behind a proxy you run); default the socket's."""
     on_server_error: Optional[Callable[[BaseException], None]] = None
     """Called for errors that are not the caller's fault (answered 500, or 503 when an authorization server is down)."""
+    well_known: Any = None
+    """The ``/.well-known/mcp`` discovery document, served by the gate at the origin of ``resource``: an agent reads
+    this server's DID there (the SDK's signing transport does), and whether it signs its answers. On by default
+    whenever the gate knows its DID (``service_did``, or the verifier's); ``False`` turns it off, and a dict (or a
+    ``WellKnownMcpConfig``) sets the document's other members. The DID, the origin, the MCP endpoint and the
+    KYA-OS layer's description always come from the gate."""
 
 
 def _reason_code(error: BaseException) -> str:
@@ -235,6 +243,32 @@ class HelixMcpGate:
                     built["report_verification"] = unrecorded_reporter(opts.verifier.log, reason)
             gate_options.verifier = replace(opts.verifier, **built)
         self.gate = async_helixid_mcp_middleware(gate_options)
+        # The discovery document: this server's DID at the origin agents connect to, and whether it signs its answers.
+        self._well_known = self._build_well_known(opts)
+        self.well_known: Optional[Dict[str, Any]] = self._well_known.document if self._well_known is not None else None
+
+    @staticmethod
+    def _build_well_known(opts: HelixMcpGateOptions) -> Optional[WellKnownMcp]:
+        server_did = opts.service_did or opts.expected_target_service or getattr(opts.verifier, "service_did", None)
+        if opts.well_known is False or server_did is None:
+            return None
+        given = opts.well_known if opts.well_known is not None else {}
+        members = {f.name: getattr(given, f.name) for f in fields(WellKnownMcpConfig)} if isinstance(given, WellKnownMcpConfig) else dict(given)
+        url = urlsplit(opts.resource)
+        kyaos = opts.kyaos
+        describe = getattr(kyaos, "describe", None)
+        built = create_well_known_mcp(
+            WellKnownMcpConfig(
+                **{
+                    **members,
+                    "server_did": server_did,
+                    "public_origin": f"{url.scheme}://{url.netloc.rpartition('@')[2]}",
+                    "tools_endpoint": opts.resource,
+                    "kyaos": describe() if callable(describe) else None,
+                }
+            )
+        )
+        return built if built.document is not None else None
 
     def _check_audit(self, own_audit: GateAudit) -> None:
         """Runs the startup check and settles ``audit_ready``; a check that cannot run is an empty list, never an error."""
@@ -275,6 +309,8 @@ class HelixMcpGate:
         path, method = scope["path"], scope["method"]
         if path == self._metadata_path and method == "GET":
             await respond(200, self.metadata)
+            return
+        if self._well_known is not None and await self._well_known.handle(scope, receive, raw_send):
             return
         if path != self.mcp_path:
             await self.app(scope, receive, raw_send)

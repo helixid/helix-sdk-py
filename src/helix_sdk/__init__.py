@@ -321,9 +321,18 @@ __all__ = [
     "server_card_meta",
     "validate_entity_card",
     "kyaos",
+    # The signing transport for the official MCP client (helix_sdk.transport).
+    "TRANSPORT_ERROR_CODE",
+    "HelixTransport",
+    "TransportError",
+    "authorization_required_result",
+    "helix_transport",
 ]
 
 # KYA-OS (story L2-A): canonical JSON hashing, EdDSA JWS and the Signer, the
 # session handshake and the client side of the detached response proof, as
 # one namespace like helix-sdk-js's `kyaos` export.
 from . import kyaos  # noqa: E402
+
+# The signing transport for the official MCP client, like helix-sdk-js's top-level `helixTransport`.
+from .transport import TRANSPORT_ERROR_CODE, HelixTransport, TransportError, authorization_required_result, helix_transport  # noqa: E402

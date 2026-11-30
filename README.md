@@ -123,6 +123,37 @@ app = HelixMcpGate(
 
 `examples/request_proof_demo.py` runs the sign / verify / replay / tamper cycle offline.
 
+### Agents written in code: the signing transport
+
+With the official MCP client, connect through `helix_transport` and write
+nothing else for HelixID:
+
+```python
+from mcp import Client
+from helix_sdk import helix_transport
+
+async with Client(helix_transport("https://orders.example/mcp")) as client:
+    result = await client.call_tool("lookup_order", {"orderId": "o-1"})
+```
+
+`helix_transport(url)` is an MCP client transport, like the MCP SDK's own
+`streamable_http_client(url)`, so it also works with a `ClientSession`:
+`async with helix_transport(url) as (read, write), ClientSession(read, write) as session:`.
+
+- The agent's identity comes from the environment: `HELIX_AGENT_DID` with
+  `HELIX_SIGNING_KEY` or `HELIX_API_KEY`.
+- The service's DID is read from its `/.well-known/mcp`, which
+  `HelixMcpGate` serves. There is no `TARGET_SERVICE` to set.
+- When the service says it signs its answers, each answer is checked. An
+  answer whose signature does not hold is an error, never handed to your
+  code.
+- When the service needs a user's consent, the call returns a normal tool
+  result asking the user to open the link and approve, then ask again. A
+  chat agent's model shows it. The next call carries the grant.
+
+It needs the `mcp` package (the `mcp-middleware` extra). Frameworks that only
+take a URL cannot use it: they never hand over a transport.
+
 ### Acting for a user
 
 When a service needs the user's consent it answers the call with a link to
@@ -470,6 +501,11 @@ async def app(scope, receive, send):
     ...
 # any other host: well_known.respond() is (status, headers, body)
 ```
+
+`HelixMcpGate` serves this document by itself whenever it knows its DID (`service_did`, or the verifier's): the
+DID, the MCP endpoint (`resource`) and whether it signs its answers (from `kyaos`). `well_known=False` turns that off
+(a host serving its own document, as `examples/mcp_order_management` does); a dict such as
+`{"status_list_credential": ...}` sets the document's other members. `gate.well_known` is the document.
 
 `enabled=False` answers 404. Validation needs `jsonschema` (in the `mcp-middleware` and `all` extras); the `uri`,
 `uri-reference` and `email` formats are checked with ajv-formats' own expressions, so both languages refuse the same

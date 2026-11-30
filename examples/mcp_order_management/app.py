@@ -179,6 +179,8 @@ def create_order_app(
             audit=audit if audit is not None else False,
             kyaos=kyaos,
             on_server_error=on_server_error,
+            # This sample serves its own discovery document (`well_known`, from the environment), so the gate serves none.
+            well_known=False,
         ),
     )
 
