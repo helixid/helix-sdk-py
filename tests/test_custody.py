@@ -11,6 +11,7 @@ import os
 import stat
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 import nacl.signing
 import pytest
@@ -271,7 +272,7 @@ def test_custodial_signer_signs_through_the_api_and_holds_nothing() -> None:
     assert api.calls[0]["headers"]["authorization"] == "Bearer acc"
     assert repr(signer) == f"HelixCustodialSigner(did={DID!r}, kid='key-1')"
     assert signer.verification_method_id == f"{DID}#key-1"
-    owner = HelixCustodialSigner(DID, api_url="https://h", subject="owner", http=signing_api(subject="owners"))
+    owner = HelixCustodialSigner(DID, api_url="https://h", subject="owner", api_key="k", http=signing_api(subject="owners"))
     assert len(owner.sign(b"x")) == 64
     via_client = HelixCustodialSigner(DID, client=HelixCustodyClient("https://h", http=signing_api()))
     assert len(via_client.sign(bytearray(b"x"))) == 64
@@ -279,20 +280,110 @@ def test_custodial_signer_signs_through_the_api_and_holds_nothing() -> None:
 
 def test_custodial_signer_refuses_what_is_not_its_signature() -> None:
     with pytest.raises(ValueError, match="signed with"):
-        HelixCustodialSigner(DID, api_url="https://h", http=signing_api(kid=f"{DID}#key-9")).sign(b"x")
+        HelixCustodialSigner(DID, api_url="https://h", api_key="k", http=signing_api(kid=f"{DID}#key-9")).sign(b"x")
     short = FakeApi({f"POST /v1/agents/{DID}/sign": lambda body: {"did": DID, "kid": f"{DID}#key-1", "signature": "AAAA"}})
     with pytest.raises(ValueError, match="64-byte"):
-        HelixCustodialSigner(DID, api_url="https://h", http=short).sign(b"x")
+        HelixCustodialSigner(DID, api_url="https://h", api_key="k", http=short).sign(b"x")
     refused = FakeApi({f"POST /v1/agents/{DID}/sign": lambda body: (409, {"error": {"code": "CUSTODIAL_SIGNING_REFUSED", "message": "self"}})})
     with pytest.raises(CustodyApiError) as error:
-        HelixCustodialSigner(DID, api_url="https://h", http=refused).sign(b"x")
+        HelixCustodialSigner(DID, api_url="https://h", api_key="k", http=refused).sign(b"x")
     assert error.value.code == "CUSTODIAL_SIGNING_REFUSED"
     with pytest.raises(TypeError):
-        HelixCustodialSigner(DID, api_url="https://h").sign("text")  # type: ignore[arg-type]
+        HelixCustodialSigner(DID, api_url="https://h", api_key="k").sign("text")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        HelixCustodialSigner("x", api_url="https://h")
-    with pytest.raises(ValueError, match="api_url or client"):
-        HelixCustodialSigner(DID)
+        HelixCustodialSigner("x", api_url="https://h", api_key="k")
+
+
+def test_custodial_signer_reads_the_agent_did_its_api_key_and_the_api_address_from_the_environment() -> None:
+    from helix_sdk.custody import HELIX_API_URL
+
+    api = signing_api()
+    from_env = HelixCustodialSigner(env={"HELIX_AGENT_DID": f" {DID} ", "HELIX_API_KEY": "agent-key"}, http=api)
+    assert from_env.did == DID
+    from_env.sign(b"x")
+    assert HELIX_API_URL == "https://api.helixid.dev"
+    assert api.calls[0]["url"] == f"{HELIX_API_URL}/v1/agents/{quote(DID, safe='')}/sign"
+    assert api.calls[0]["headers"]["authorization"] == "Bearer agent-key"
+    self_hosted = signing_api()
+    HelixCustodialSigner(env={"HELIX_AGENT_DID": DID, "HELIX_API_KEY": "k", "HELIX_API_URL": "https://helix.internal"}, http=self_hosted).sign(b"x")
+    assert self_hosted.calls[0]["url"] == f"https://helix.internal/v1/agents/{quote(DID, safe='')}/sign"
+    with pytest.raises(ValueError, match="^HelixCustodialSigner: pass did, or set HELIX_AGENT_DID$"):
+        HelixCustodialSigner(env={})
+    with pytest.raises(ValueError, match="HELIX_AGENT_DID must be a DID"):
+        HelixCustodialSigner(env={"HELIX_AGENT_DID": "agent-1", "HELIX_API_KEY": "k"})
+    with pytest.raises(ValueError, match="set HELIX_API_KEY"):
+        HelixCustodialSigner(env={"HELIX_AGENT_DID": DID, "HELIX_API_KEY": " "})
+    # An admin key (self-hosted set-up) or a client of one's own needs no agent key.
+    assert HelixCustodialSigner(env={"HELIX_AGENT_DID": DID}, admin_api_key="admin").did == DID
+    assert HelixCustodialSigner(env={"HELIX_AGENT_DID": DID}, client=HelixCustodyClient("https://h")).did == DID
+
+
+def test_custodial_signer_reads_os_environ_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HELIX_AGENT_DID", DID)
+    monkeypatch.setenv("HELIX_API_KEY", "agent-key")
+    assert HelixCustodialSigner().did == DID
+
+
+# ---------------------------------------- EnvSigner: the agent DID and its key, no key id
+
+
+def published(*keys: Tuple[str, str]) -> Dict[str, Any]:
+    """A DID document of DID publishing each (fragment, public key hex)."""
+    return {
+        "id": DID,
+        "verificationMethod": [
+            {"id": f"{DID}#{kid}", "type": "JsonWebKey2020", "controller": DID, "publicKeyJwk": {"kty": "OKP", "crv": "Ed25519", "x": base64url_encode(bytes.fromhex(public))}}
+            for kid, public in keys
+        ],
+    }
+
+
+AGENT_ENV = {"HELIX_AGENT_DID": DID, "HELIX_SIGNING_KEY": SEED_HEX}
+
+
+def test_env_signer_reads_helix_agent_did_and_finds_its_key_id_in_the_published_did_document() -> None:
+    assert EnvSigner(env=AGENT_ENV).did == DID
+    other = bytes(nacl.signing.SigningKey.generate().verify_key).hex()
+    asked: List[str] = []
+
+    def resolve(did: str) -> Dict[str, Any]:
+        asked.append(did)
+        return published(("key-2", other), ("key-7", PUBLIC_HEX))
+
+    signer = EnvSigner.from_env(env=AGENT_ENV, resolve_did=resolve)
+    assert (signer.did, signer.kid, asked) == (DID, "key-7", [DID])
+    nacl.signing.VerifyKey(bytes.fromhex(PUBLIC_HEX)).verify(b"x", signer.sign(b"x"))
+    assert repr(signer) == f"EnvSigner(did={DID!r}, kid='key-7')"
+    # Another variable for the key, named the same way it is read.
+    custom = EnvSigner.from_env(env_var="AGENT_KEY", env={"HELIX_AGENT_DID": DID, "AGENT_KEY": SEED_HEX}, resolve_did=resolve)
+    assert custom.kid == "key-7"
+
+
+def test_env_signer_from_env_says_what_is_missing() -> None:
+    with pytest.raises(ValueError, match="^EnvSigner: pass did, or set HELIX_AGENT_DID$"):
+        EnvSigner(env={"HELIX_SIGNING_KEY": SEED_HEX})
+    with pytest.raises(ValueError, match="HELIX_AGENT_DID must be a DID"):
+        EnvSigner(env={"HELIX_AGENT_DID": "agent-1"})
+    with pytest.raises(ValueError, match=f"^EnvSigner: the DID document of {DID} could not be read$"):
+        EnvSigner.from_env(env=AGENT_ENV, resolve_did=lambda did: None)
+
+    def unreachable(did: str) -> Any:
+        raise OSError("404")
+
+    with pytest.raises(ValueError, match="could not be read: 404"):
+        EnvSigner.from_env(env=AGENT_ENV, resolve_did=unreachable)
+    stranger = bytes(nacl.signing.SigningKey.generate().verify_key).hex()
+    with pytest.raises(ValueError, match="publishes no key matching HELIX_SIGNING_KEY"):
+        EnvSigner.from_env(env=AGENT_ENV, resolve_did=lambda did: published(("key-1", stranger)))
+    with pytest.raises(ValueError, match="HELIX_SIGNING_KEY is not set"):
+        EnvSigner.from_env(env={"HELIX_AGENT_DID": DID})
+    # A did:key needs no lookup to resolve: its document is the DID itself.
+    from helix_sdk.keys import public_key_to_multibase
+
+    key = nacl.signing.SigningKey.generate()
+    did_key = f"did:key:{public_key_to_multibase(bytes(key.verify_key).hex())}"
+    own = EnvSigner.from_env(env={"HELIX_AGENT_DID": did_key, "HELIX_SIGNING_KEY": bytes(key).hex()})
+    assert own.kid == did_key[len("did:key:"):]
 
 
 # ----------------------------------------------- the runtime takes any Signer
@@ -310,7 +401,7 @@ def test_request_proof_through_any_signer_is_the_same_and_verifies() -> None:
 
     via_env = prove(EnvSigner(DID, env={"HELIX_SIGNING_KEY": SEED_HEX}))
     api = signing_api(seed=SEED)
-    via_helix = prove(HelixCustodialSigner(DID, api_url="https://h", http=api))
+    via_helix = prove(HelixCustodialSigner(DID, api_url="https://h", api_key="k", http=api))
     assert via_helix == via_env
     assert via_helix["kid"] == f"{DID}#key-1"
     assert verify_detached_jws(via_helix, bytes.fromhex(PUBLIC_HEX))
@@ -601,6 +692,26 @@ def test_cli_init_on_helix_hosting_reports_like_the_js_cli(tmp_path: Path, monke
     assert "Credential: vc:1" in out
     assert "(private key, mode 0600: keep it on this host)" in out
     assert "Publish the two documents" not in out
+    # The key file holds just the two variables the SDK reads, and init says what to do with it.
+    env_file = (tmp_path / "a" / "signing-key.env").read_text(encoding="utf-8")
+    assert [line.split("=")[0] for line in env_file.splitlines() if line and not line.startswith("#")] == ["HELIX_AGENT_DID", "HELIX_SIGNING_KEY"]
+    assert f"HELIX_AGENT_DID={DID}" in env_file
+    key_file = tmp_path / "a" / "signing-key.env"
+    assert out.endswith(
+        "\n".join(
+            [
+                "",
+                "Next steps:",
+                f"  1. {key_file} is secret: it holds the agent's private key. Keep it on this host, out of version control and out of logs.",
+                "  2. It sets the two variables the SDK reads, HELIX_AGENT_DID and HELIX_SIGNING_KEY. Load it where the agent runs, for example:",
+                f"       set -a; . {key_file}; set +a",
+                "  3. In code, nothing else to pass:",
+                "       signer = EnvSigner.from_env()                        # helix_sdk (Python)",
+                "       const signer = await EnvSigner.fromEnv();            // @helixid/sdk-js",
+            ]
+        )
+        + "\n"
+    )
 
     code, out, _ = _run("init", "--token", "enroll:t", "--out", str(tmp_path / "j"), "--api-url", "https://helix.example", "--json")
     assert code == 0
@@ -633,7 +744,9 @@ def test_cli_own_hosting_pending_then_activate(tmp_path: Path, monkeypatch: pyte
     assert "then activate" not in out
     assert f"{tmp_path / 'b' / 'did.json'}  ->  https://owner.example/agents/bot/did.json" in out
     assert "(not resolving yet: not published)" in out
-    assert f"To check now: helix-custody activate --token <token> --out {tmp_path / 'b'}" in out
+    # Next steps come before what to publish, as the JS command prints them.
+    assert out.index("Next steps:") < out.index("Publish the two documents on your domain:")
+    assert f"To check now: helix activate --token <token> --out {tmp_path / 'b'}" in out
 
     code, out, _ = _run("activate", "--token", "enroll:t", "--out", str(tmp_path / "b"), "--api-url", "https://h")
     assert (code, out) == (0, "\u26a0 Not active yet: not published\n")
@@ -696,6 +809,8 @@ def test_cli_custody_take_reports_like_the_js_cli(tmp_path: Path, monkeypatch: p
     assert lines[2] == f"Previous key: {DID}#key-1, in the DID document until 2026-11-23T00:00:00.000Z, shredded in Helix"
     assert lines[3] == "Hops:         not reissued (story C-E)"
     assert lines[4] == f"Publish the updated did.json and card.json from {tmp_path / 'c'} on your domain."
+    assert lines[5:8] == ["", "Next steps:", f"  1. {tmp_path / 'c' / 'signing-key.env'} is secret: it holds the agent's private key. Keep it on this host, out of version control and out of logs."]
+    assert f"       set -a; . {tmp_path / 'c' / 'signing-key.env'}; set +a" in lines
 
     quiet = FakeApi({f"POST /v1/services/{DID}/custody": lambda body: {"did": DID, "label": "custody: self", "kid": f"{DID}#{body['kid']}", "previousKid": f"{DID}#key-1", "retiresAt": "r", "hopReissue": {"reissued": 1, "pending": False}, "documents": {}}})
     monkeypatch.setattr(custody_module, "_requests_call", quiet)
@@ -705,6 +820,15 @@ def test_cli_custody_take_reports_like_the_js_cli(tmp_path: Path, monkeypatch: p
     assert quiet.calls[0]["headers"]["authorization"] == "Bearer acc"
     code, out, _ = _run("take", "--did", DID, "--out", str(tmp_path / "s2"), "--api-url", "https://h", "--subject", "service", "--json")
     assert json.loads(out)["label"] == "custody: self"
+
+
+def test_the_command_is_named_helix_as_in_helix_sdk_js(capsys: pytest.CaptureFixture) -> None:
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    assert capsys.readouterr().out.startswith("usage: helix ")
+    with pytest.raises(SystemExit):
+        main(["activate", "--help"])
+    assert "the enrollment token helix init used" in capsys.readouterr().out
 
 
 def test_parity_helpers_and_exports() -> None:
@@ -720,3 +844,13 @@ def test_parity_helpers_and_exports() -> None:
     assert {"enrollmentToken", "documents", "publishRequired", "vcId"} <= set(custody_module.OnboardingResult.__annotations__)
     assert custody_module.OnboardingResult.__total__ is False and custody_module.CustodyView.__total__ is True
     assert set(custody_module.CustodyView.__annotations__) == {"did", "subjectType", "name", "keyCustody", "didHosting", "label", "conformant", "status", "kid", "credentialVcId", "keys"}
+
+
+def test_next_steps_name_a_custom_key_variable():
+    from helix_sdk.custody import next_steps
+
+    assert "EnvSigner.from_env()" in "\n".join(next_steps("/x/signing-key.env"))
+    custom = "\n".join(next_steps("/x/signing-key.env", "AGENT_KEY"))
+    assert 'EnvSigner.from_env(env_var="AGENT_KEY")' in custom
+    assert "EnvSigner.fromEnv({ envVar: 'AGENT_KEY' })" in custom
+    assert "HELIX_AGENT_DID and AGENT_KEY" in custom

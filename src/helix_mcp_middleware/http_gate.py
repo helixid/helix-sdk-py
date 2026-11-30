@@ -45,7 +45,7 @@ from .kyaos.runtime import KyaOsDenied, KyaOsNeedsAuthorization
 from .metadata import build_protected_resource_metadata, protected_resource_metadata_url, to_http_error_response
 from .middleware import async_helixid_mcp_middleware
 from .types import MCPMiddlewareOptions
-from .verify_locally import LocalVerifierOptions
+from .verify_locally import LocalVerifierOptions, recorded_by_audit_trail, unrecorded_reporter
 
 AUTHENTICATED_AGENT_STATE_KEY = "helix_mcp_authenticated_agent_did"
 """Where the gate leaves, in the ASGI scope's ``state``, the agent a KYA-OS
@@ -221,10 +221,19 @@ class HelixMcpGate:
             threading.Thread(target=self._check_audit, args=(own_audit,), name="helix-audit-check", daemon=True).start()
         if opts.audit_sink is None and self.audit is not None:
             gate_options.audit_sink = self.audit.tool_audit_sink()
-        if isinstance(opts.verifier, LocalVerifierOptions) and opts.verifier.nonce_store is None:
-            clock = opts.verifier.clock
-            store = kyaos.nonce_store if kyaos is not None else nonce_store_from_env(opts.env, now=(lambda: clock() / 1000) if clock is not None else time.time)
-            gate_options.verifier = replace(opts.verifier, nonce_store=store)
+        if isinstance(opts.verifier, LocalVerifierOptions):
+            built: Dict[str, Any] = {}
+            if opts.verifier.nonce_store is None:
+                clock = opts.verifier.clock
+                built["nonce_store"] = kyaos.nonce_store if kyaos is not None else nonce_store_from_env(opts.env, now=(lambda: clock() / 1000) if clock is not None else time.time)
+            # The report hook: with audit on, the trail records each verification in the call's decision event; with it off, say why once.
+            if opts.verifier.report_verification is None:
+                if self.audit is not None:
+                    built["report_verification"] = recorded_by_audit_trail
+                else:
+                    reason = "audit: false" if opts.audit is False else f"audit is off: {getattr(own_audit, 'reason', None) or 'no trail'}"
+                    built["report_verification"] = unrecorded_reporter(opts.verifier.log, reason)
+            gate_options.verifier = replace(opts.verifier, **built)
         self.gate = async_helixid_mcp_middleware(gate_options)
 
     def _check_audit(self, own_audit: GateAudit) -> None:

@@ -45,4 +45,4 @@ def test_an_explicit_kid_still_wins_and_a_did_web_keeps_key_1() -> None:
 def test_the_custody_helpers_use_the_same_default() -> None:
     assert kid_fragment(DID_KEY) == MULTIBASE
     assert kid_fragment("did:web:helix.example") == "key-1"
-    assert HelixCustodialSigner(DID_KEY, api_url="http://127.0.0.1:1").kid == MULTIBASE
+    assert HelixCustodialSigner(DID_KEY, api_url="http://127.0.0.1:1", api_key="k").kid == MULTIBASE

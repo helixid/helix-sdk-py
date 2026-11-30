@@ -52,8 +52,8 @@ all = [
 ]
 
 [project.scripts]
-# KYA-OS story F-3: helix-custody init|activate|take
-helix-custody = "helix_sdk.custody:main"
+# helix init|activate|custody take, the same command as helix-sdk-js's CLI
+helix = "helix_sdk.custody:main"
 
 [project.urls]
 Homepage = "https://github.com/helixid/helix-sdk-py"

@@ -17,9 +17,9 @@ status checks are API calls made through HelixClient. The Helix VP is gone
 (helix_sdk.verifier.verify, or helix_mcp_middleware).
 
 An agent signs with a key Helix holds (HelixCustodialSigner, the default) or
-with one it holds itself (EnvSigner, after `helix init` / `helix-custody
-init`). HelixClient.onboard_agent() is the legacy enrolment route, with
-server-side keygen. AgentWallet and its encrypted-file load()/save() remain
+with one it holds itself (EnvSigner, after `helix init`; the Python command
+has the same name). HelixClient.onboard_agent() is the legacy enrolment
+route, with server-side keygen. AgentWallet and its encrypted-file load()/save() remain
 for other actors' key storage (e.g. an issuer's own key material), not for
 agent onboarding.
 """

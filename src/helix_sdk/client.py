@@ -237,7 +237,7 @@ class HelixClient:
         so there is no local keypair, wallet file or passphrase. Returns
         {agentDid, vcId} only. New agents are created through the custody
         routes instead: in the console (a Helix-held key by default), or with
-        `helix init` (`helix-custody init` in Python) to keep a key of your
+        `helix init` (the same command in Python) to keep a key of your
         own. `enrollment_token` must already exist (POST
         /v1/enrollment-tokens, not exposed as an SDK method -- an agent-owner
         action, not something the onboarding agent itself does)."""

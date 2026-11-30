@@ -33,6 +33,7 @@ from helix_mcp_middleware import (
     helixid_mcp_middleware,
 )
 from helix_mcp_middleware.gate_audit import is_audit_trail
+from mcp_proof_helpers import NOW_MS, make_agent, proof_meta
 
 SERVICE = "did:web:orders.helix.test"
 KEY = {"HELIX_API_KEY": "hak_service_key"}
@@ -432,6 +433,46 @@ def test_a_startup_check_that_cannot_run_never_breaks_start_up() -> None:
     assert gate.audit_ready.result(timeout=5) == []
     assert gate.audit is not None
     assert gate_of(service_did=SERVICE, env={}, audit={"log": Broken()}).audit_ready.result(timeout=5) == []
+
+
+# -- the verifier's report hook in the gate ---------------------------------------------
+
+REPORT_AGENT = make_agent()
+
+
+def verify_once(env: Dict[str, str], audit: Any = None, **settings: Any) -> List[str]:
+    """One verified call through the gate, with the verifier built from settings that set no report hook (unless ``settings`` do)."""
+    said: List[str] = []
+    verifier = LocalVerifierOptions(resolve_did=lambda did: REPORT_AGENT["document"], clock=lambda: NOW_MS, log=said.append, **settings)
+    gate = HelixMcpGate(
+        tool_app,
+        resource=RESOURCE,
+        service_did=SERVICE,
+        env=env,
+        required_scopes=[],
+        minimum_level="L1",
+        verifier=verifier,
+        audit=audit if audit is not None else {"http": FakeApi(), "log": RecordingLog(), "startup_check": False},
+    )
+    call = {"name": "lookup_order", "input": {}, "_meta": proof_meta(REPORT_AGENT["signer"], SERVICE, "lookup_order", {})}
+    asyncio.run(gate.gate.authorize(call))
+    return said
+
+
+def test_the_gate_says_nothing_when_audit_is_on_the_trail_records_each_verification_in_the_calls_decision_event() -> None:
+    assert verify_once(KEY) == []
+    assert verify_once({}, audit=create_mcp_audit_trail(MemoryAuditSink(), SERVICE)) == []
+
+
+def test_the_gate_says_once_and_why_when_audit_is_off() -> None:
+    assert verify_once({}, audit={"log": RecordingLog()}) == ["[kya-os] local verifications are unrecorded: audit is off: HELIX_API_KEY is not set"]
+    assert verify_once(KEY, audit=False) == ["[kya-os] local verifications are unrecorded: audit: false"]
+
+
+def test_the_gate_keeps_a_report_hook_of_the_hosts_own() -> None:
+    reports: List[Any] = []
+    assert verify_once(KEY, audit=False, report_verification=reports.append) == []
+    assert [report["ok"] for report in reports] == [True]
 
 
 # -- the guard's audit_sink --------------------------------------------------------------

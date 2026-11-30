@@ -189,9 +189,12 @@ def test_says_once_that_verifications_are_unrecorded_without_a_report_hook(capsy
     verifier = create_local_verifier(service_did=SERVICE, resolve_did=lambda did: PLAIN_DOCUMENT, clock=lambda: NOW_MS, log=logged.append)
     verifier.verify_call({"name": "t", "_meta": proof_meta(SIGNER, SERVICE, "t")})
     verifier.verify_call({"name": "t", "_meta": proof_meta(SIGNER, SERVICE, "t")})
-    assert len(logged) == 1 and "unrecorded" in logged[0]
+    assert logged == ["[kya-os] local verifications are unrecorded: no report_verification hook is set"]
     unrecorded_reporter()({"ok": True})
     assert "unrecorded" in capsys.readouterr().err
+    said: List[str] = []
+    unrecorded_reporter(said.append, "audit: false")({"ok": True})
+    assert said == ["[kya-os] local verifications are unrecorded: audit: false"]
 
 
 def test_reports_every_verification_and_survives_a_hook_that_raises_or_is_async() -> None:

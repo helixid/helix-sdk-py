@@ -43,8 +43,20 @@ from .common import base58btc_decode
 
 JWS_ALG = "EdDSA"
 DEFAULT_SIGNING_KEY_ENV_VAR = "HELIX_SIGNING_KEY"
+AGENT_DID_ENV_VAR = "HELIX_AGENT_DID"
+"""The agent's DID: with ``HELIX_SIGNING_KEY`` (own key) or ``HELIX_API_KEY`` (key Helix holds), all an agent needs."""
 DEFAULT_KID_FRAGMENT = "key-1"
 _DID_KEY_PREFIX = "did:key:"
+
+
+def agent_did_from_env(env: Mapping[str, str], who: str) -> str:
+    """``HELIX_AGENT_DID`` from ``env``, checked; ``who`` names the caller in the error."""
+    did = (env.get(AGENT_DID_ENV_VAR) or "").strip()
+    if not did:
+        raise ValueError(f"{who}: pass did, or set {AGENT_DID_ENV_VAR}")
+    if not did.startswith("did:"):
+        raise ValueError(f"{who}: {AGENT_DID_ENV_VAR} must be a DID")
+    return did
 
 
 def default_kid_fragment(did: str) -> str:
@@ -108,16 +120,23 @@ class EnvSigner(Signer):
     32-byte hex or PKCS8 DER seed hex, as HELIX_SIGNING_KEY already is) read
     from an environment variable at every sign() call. The instance itself
     never holds the key, so serialising or logging a Signer leaks nothing. An
-    agent whose key Helix holds signs through HelixCustodialSigner instead."""
+    agent whose key Helix holds signs through HelixCustodialSigner instead.
+
+    ``did`` defaults to ``HELIX_AGENT_DID`` from ``env``; ``kid`` to
+    ``default_kid_fragment(did)``, and :meth:`from_env` finds it in the
+    agent's DID document instead."""
 
     def __init__(
         self,
-        did: str,
+        did: Optional[str] = None,
         kid: Optional[str] = None,
         env_var: str = DEFAULT_SIGNING_KEY_ENV_VAR,
         env: Optional[Mapping[str, str]] = None,
     ) -> None:
-        if not did.startswith("did:"):
+        source = env if env is not None else os.environ
+        if did is None:
+            did = agent_did_from_env(source, "EnvSigner")
+        if not isinstance(did, str) or not did.startswith("did:"):
             raise ValueError("EnvSigner: did must be a DID")
         if kid is None:
             kid = default_kid_fragment(did)
@@ -132,8 +151,38 @@ class EnvSigner(Signer):
         self._env_var = env_var
         # A closure, not the mapping itself: vars()/repr() of a signer show
         # the DID and kid and nothing of where the key lives.
-        source = env if env is not None else os.environ
         self._read_secret = lambda: source.get(env_var)
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        env_var: str = DEFAULT_SIGNING_KEY_ENV_VAR,
+        env: Optional[Mapping[str, str]] = None,
+        did: Optional[str] = None,
+        resolve_did: Optional[DidResolver] = None,
+    ) -> "EnvSigner":
+        """The Signer of the agent the environment names: ``HELIX_AGENT_DID``
+        and ``HELIX_SIGNING_KEY``, nothing else. There is no key id to set: the
+        public half of the key is worked out here and the matching key is
+        looked up in the agent's published DID document, once (``resolve_did``,
+        default the did:key / did:web resolver). Raises ValueError when the
+        document cannot be read or publishes no matching key."""
+        from ..verifier.resolve import create_did_resolver, ed25519_keys_of  # the verifier imports this module
+
+        draft = cls(did, env_var=env_var, env=env)
+        public_key = base64url_encode(bytes.fromhex(draft.public_key_hex()))
+        resolve = resolve_did if resolve_did is not None else create_did_resolver()
+        try:
+            document = resolve(draft.did)
+        except Exception as error:  # noqa: BLE001 - every failure to read is said the same way
+            raise ValueError(f"EnvSigner: the DID document of {draft.did} could not be read: {error}") from error
+        if document is None:
+            raise ValueError(f"EnvSigner: the DID document of {draft.did} could not be read")
+        match = next((key for key in ed25519_keys_of(document) if key["x"] == public_key), None)
+        if match is None:
+            raise ValueError(f"EnvSigner: the DID document of {draft.did} publishes no key matching {env_var}")
+        return cls(draft.did, kid=match["kid"], env_var=env_var, env=env)
 
     @property
     def verification_method_id(self) -> str:

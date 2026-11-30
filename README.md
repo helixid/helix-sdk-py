@@ -60,15 +60,16 @@ An agent signs every MCP request it sends. The proof is bound to that
 request's body and to the service's DID, and lives 60 seconds at most.
 
 By default Helix holds the agent's key, so the agent asks Helix to sign
-(`HelixCustodialSigner`). There is no private key on your side:
+(`HelixCustodialSigner`). There is no private key on your side. Set two
+variables, both from the console when you created the agent:
+`HELIX_AGENT_DID` and `HELIX_API_KEY` (this agent's API key).
 
 ```python
 import os, uuid, requests
 from helix_sdk import HelixCustodialSigner, kyaos
 
-signer = HelixCustodialSigner(
-    os.environ["AGENT_DID"], api_url="https://api.helixid.dev", api_key=os.environ["HELIX_API_KEY"],
-)
+# Reads HELIX_AGENT_DID and HELIX_API_KEY; signs at https://api.helixid.dev.
+signer = HelixCustodialSigner()
 signed = kyaos.with_request_proof(
     {"name": "search_books", "arguments": {"query": "dune"}},
     signer,
@@ -82,23 +83,24 @@ reply = requests.post(
 )
 ```
 
-`AGENT_DID` is the agent's DID, from the console when you created the agent;
-`HELIX_API_KEY` is this agent's API key; `TARGET_SERVICE` is the service's
-DID. Pass `chain=hops` to carry a delegation chain (root to leaf) beside the
+`TARGET_SERVICE` is the service's DID. Set `HELIX_API_URL` to sign at
+another Helix deployment. Pass `chain=hops` to carry a delegation chain (root to leaf) beside the
 proof.
 
 ### If you hold your own key
 
-Create the agent with `helix init` (`helix-custody init` on a Python-only
-host; the key is generated on your machine and only its public half is sent),
-then sign with `EnvSigner`. Nothing else changes:
+Create the agent with `helix init` (the key is generated on your machine and
+only its public half is sent; this package installs the same `helix init`
+command). It writes `signing-key.env` with two variables, `HELIX_AGENT_DID`
+and `HELIX_SIGNING_KEY`; keep that file secret and load it where the agent
+runs. Then sign with `EnvSigner`. Nothing else changes:
 
 ```python
 import os
 from helix_sdk import EnvSigner, kyaos
 
-# Reads the private key from HELIX_SIGNING_KEY at each sign() call.
-signer = EnvSigner(os.environ["AGENT_DID"])
+# Reads HELIX_AGENT_DID and HELIX_SIGNING_KEY, and finds the key's id in the agent's DID document.
+signer = EnvSigner.from_env()
 signed = kyaos.with_request_proof(call, signer, audience=os.environ["TARGET_SERVICE"])
 ```
 
@@ -496,11 +498,13 @@ Platform-operator workflows (DID/wallet/status-list/VC lifecycle) are covered
 by `helix-sdk-js`'s `cli` package -- the CLI has a single canonical
 implementation rather than one per SDK language.
 
-The one exception is custody (KYA-OS story F-3): `helix-custody init`,
-`helix-custody activate` and `helix-custody custody take` (`take` alone also
-works; or `python -m helix_sdk.custody`) do and print what `helix init`,
-`helix activate` and `helix custody take` do, with the same options, for
-Python-only hosts. `--json` prints the result as JSON instead. They exit 0
+The one exception is custody: this package installs a `helix` command with
+`helix init`, `helix activate` and `helix custody take` (`take` alone also
+works; or `python -m helix_sdk.custody`). They do and print what the
+helix-sdk-js commands of the same names do, with the same options, for
+Python-only hosts. `init` and `custody take` end with what to do next: which
+file is secret and the one line that loads it. `--json` prints the result as
+JSON instead. They exit 0
 when the command ran, an agent still waiting for its documents included, and
 1 with the error on stderr. The same steps are functions: `helix_init`,
 `activate_agent`, `change_to_self_custody`.
