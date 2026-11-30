@@ -1,25 +1,25 @@
 # Copyright 2026 DgVerse LLP
 # Licensed under the Apache License, Version 2.0
 """
-The service's half of KYA-OS story L3-H in the middleware (parity with
+The service's half of user consent in the middleware (parity with
 helix-sdk-js's ``createHelixConsent`` / ``consentRetryAuthorizer``): the consent
-page a ``needs_authorization`` challenge (L3-E) points at is Helix's, and the
-root of the agent's new chain is signed there by the user's own did:key.
+page a ``needs_authorization`` challenge points at is Helix's, and the grant
+(the first link of the agent's chain) is signed there by the user's own
+did:key, for as long as the user chooses.
 
 - :func:`create_helix_consent` ``.authorization_url`` is the challenge's
-  ``authorization_url`` function: per challenge it builds the unsigned root
-  DelegationCredential (``invoker`` the agent, ``invocationTarget`` and
-  ``parentCapability`` this service, ``allowedAction`` the tool's scopes,
-  ``validUntil`` the end of the consented window), submits it to Helix in a
-  request this service signs, and answers the consent page URL, which the
-  challenge proof then covers.
+  ``authorization_url`` function: per challenge it builds the unsigned grant
+  (``invoker`` the agent, ``invocationTarget`` and ``parentCapability`` this
+  service, ``allowedAction`` the tool's scopes, ``validUntil`` the longest the
+  user may allow), submits it to Helix in a request this service signs, and
+  answers the consent page URL, which the challenge proof then covers.
 - :func:`consent_retry_authorizer` is the L3-E retry authorizer: the credential
   a retry carries (the signed root hop, or a chain) is verified in full by this
   service's local verifier, must delegate to the agent the resume token was
   issued to, and grants what the verifier derives. Completing consent alone
   never authorises a call.
 - ``withdraw(consent_id)``: the user withdrew in this service's settings; Helix
-  revokes the hops under the user's key.
+  revokes that grant under the user's key (``consent_id`` is its id).
 
 The service never holds a key able to sign as a user.
 """
@@ -56,16 +56,16 @@ def create_helix_consent(
     signer: Signer,
     window_seconds: float,
     *,
-    hop_lifetime_seconds: Optional[int] = None,
     service_user_of: Optional[Callable[[ChallengeInput], Optional[str]]] = None,
     display: Optional[Mapping[str, Any]] = None,
     return_url: Optional[str] = None,
     http: Any = None,
     now: Optional[Callable[[], float]] = None,
 ) -> HelixConsent:
-    """The challenge's consent page at Helix. ``service_user_of`` names this service's user for a call;
-    default the caller's OAuth subject (an id taken from the agent's word would let an agent ask consent under
-    someone else's key)."""
+    """The challenge's consent page at Helix. ``window_seconds`` is the longest the user may allow: the user
+    chooses this or less on the consent page, and the one grant Helix signs is valid exactly that long; it is
+    never renewed. ``service_user_of`` names this service's user for a call; default the caller's OAuth subject
+    (an id taken from the agent's word would let an agent ask consent under someone else's key)."""
     if isinstance(window_seconds, bool) or not isinstance(window_seconds, (int, float)) or not window_seconds > 0 or window_seconds == float("inf"):
         raise ValueError("create_helix_consent: window_seconds must be a positive number")
     if signer.did != service_did:
@@ -84,7 +84,6 @@ def create_helix_consent(
             helix_consent_api.unsigned_root_grant(
                 context.agent_did, service_did, context.scopes, datetime.fromtimestamp(clock() + window_seconds, timezone.utc)
             ),
-            hop_lifetime_seconds=hop_lifetime_seconds,
             display=display,
             return_url=return_url,
             http=http,

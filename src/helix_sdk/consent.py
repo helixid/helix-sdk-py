@@ -4,28 +4,32 @@
 # You may obtain a copy of the License at
 #    http://www.apache.org/licenses/LICENSE-2.0
 """
-The consent flow of KYA-OS story L3-H, both sides, over Helix's consent API:
-the Python twin of helix-sdk-js's ``kyaos.consent``. The root of an agent's
-chain is signed by the user's own did:key on the Helix-hosted consent page;
-neither the service nor the SDK ever holds a key able to sign as the user.
+User consent, both sides, over Helix's consent API: the Python twin of
+helix-sdk-js's ``kyaos.consent``. The first link of an agent's chain (the
+grant) is signed by the user's own did:key on the Helix-hosted consent page,
+for as long as the user chose there; neither the service nor the SDK ever
+holds a key able to sign as the user.
 
 Service side (the middleware uses these): :func:`create_consent_request`
-submits the unsigned root DelegationCredential for one of the service's users
-in a request the service signs (``helix-consent-request+jwt``) and answers the
-consent page URL, the ``authorizationUrl`` of the signed ``needs_authorization``
-challenge (L3-E); :func:`withdraw_consent` withdraws it (Helix revokes the hops
-under the user's key).
+submits the unsigned grant for one of the service's users in a request the
+service signs (``helix-consent-request+jwt``) and answers the consent page URL,
+the ``authorizationUrl`` of the signed ``needs_authorization`` challenge;
+:func:`withdraw_consent`: the user withdrew in the service's settings, and
+Helix revokes the grant under the user's key.
 
-Agent side: :func:`await_consent_hop` reads the signed root hop once the user
-approved, checked by :func:`verify_consent_hop` (issuer a did:key whose
-signature verifies from the DID alone, delegating to this agent at this
-service, a root); :class:`ConsentHopKeeper` stores it in the CredentialStore
-and renews it before it expires (:func:`renew_before`) inside the consented
-window, without a click (``helix-consent-renewal+jwt``, signed by the agent).
-A renewal asking for more than was consented is ``step_up_required``.
+Agent side: :func:`call_with_consent` is the whole loop in one call. It sends
+the tool call with the grant it holds; when the service asks for the user's
+consent it checks the service's signature on that answer, reads back a grant
+the user already gave (after a restart nothing was kept in a file), or hands
+the app the link and waits for the user, then sends the call again. Grants are
+kept in memory per user and service (:class:`ConsentGrants`). A grant is never
+renewed: when it ends, or the user withdraws it, the user is asked again. The
+steps on their own: :func:`await_consent_hop` (the grant once the user
+approved, checked by :func:`verify_consent_hop`) and
+:func:`find_consent_grants` (the live grants Helix holds for this agent).
 
-Self-custody invariant (rule 7): every request carries a JWS, never key
-material.
+Every request carries a JWS, never key material; signing goes through the
+Signer.
 """
 
 from __future__ import annotations
@@ -33,22 +37,23 @@ from __future__ import annotations
 import re
 import time
 import uuid
+import weakref
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Union
-from urllib.parse import urlsplit
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from urllib.parse import unquote, urlsplit
 
-from .credential_store import CredentialStore
-from .credentials import evaluate_delegation_chain, invoker_of, validate_credential, verify_data_integrity
+from .credentials import evaluate_delegation_chain, invoker_of, link_origin_problems, validate_credential, verify_data_integrity
 from .crypto.jws import Signer, sign_jws
 from .errors import ConsentFlowError
+from .needs_authorization import handle_needs_authorization, is_needs_authorization
+from .request_proof import with_request_proof
+from .response_proof import DidResolver
 from .verifier.resolve import did_key_document
 
 CONSENT_REQUEST_TYP = "helix-consent-request+jwt"
-CONSENT_RENEWAL_TYP = "helix-consent-renewal+jwt"
+CONSENT_LOOKUP_TYP = "helix-consent-lookup+jwt"
 CONSENT_WITHDRAWAL_TYP = "helix-consent-withdrawal+jwt"
-
-#: Renew a hop this long before its ``validUntil`` by default.
-DEFAULT_RENEW_MARGIN_SECONDS = 60
 
 
 class ConsentReasons:
@@ -56,10 +61,7 @@ class ConsentReasons:
     HOP_INVALID = "consent_hop_invalid"
     NOT_APPROVED = "consent_not_approved"
     TIMEOUT = "consent_timeout"
-    STEP_UP_REQUIRED = "step_up_required"
-    WINDOW_ENDED = "consent_window_ended"
-    WITHDRAWN = "consent_withdrawn"
-    RENEWAL_REFUSED = "consent_renewal_refused"
+    LOOKUP_REFUSED = "consent_lookup_refused"
     WITHDRAWAL_REFUSED = "consent_withdrawal_refused"
     URL_INVALID = "consent_url_invalid"
     #: Helix could not be reached (the request never got an answer).
@@ -100,7 +102,8 @@ def unsigned_root_grant(
     valid_until: Union[datetime, str],
     caveats: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """The unsigned root DelegationCredential a service fills from its catalog (SPEC.md §6.10; L3-H point 2)."""
+    """The unsigned grant a service fills from its catalog (SPEC.md §6.10). ``valid_until`` is the longest the
+    user may allow; the user chooses this or less on the consent page."""
     subject: Dict[str, Any] = {
         "invoker": agent_did,
         "invocationTarget": service_did,
@@ -148,7 +151,6 @@ def create_consent_request(
     service_user_id: str,
     grant: Mapping[str, Any],
     *,
-    hop_lifetime_seconds: Optional[int] = None,
     display: Optional[Mapping[str, Any]] = None,
     return_url: Optional[str] = None,
     http: Optional[Http] = None,
@@ -157,8 +159,6 @@ def create_consent_request(
     """Service side: ``POST /v1/consent/requests``. Returns ``{id, authorizationUrl, resultUrl, expiresAt, status}``."""
     audience = f"{_trim(helix_url)}/v1/consent/requests"
     body: Dict[str, Any] = {"serviceUserId": service_user_id, "grant": dict(grant)}
-    if hop_lifetime_seconds is not None:
-        body["hopLifetimeSeconds"] = hop_lifetime_seconds
     if display is not None:
         body["display"] = dict(display)
     if return_url is not None:
@@ -173,7 +173,9 @@ def create_consent_request(
 
 
 def withdraw_consent(helix_url: str, signer: Signer, consent_id: str, *, http: Optional[Http] = None, now: Optional[float] = None) -> Dict[str, Any]:
-    """Service side: ``POST /v1/consent/withdrawals``. Helix revokes every live hop of the consent under the user's key."""
+    """Service side: ``POST /v1/consent/withdrawals``. Helix revokes the grant ``consent_id`` names under the user's
+    key. Returns ``{consentId, userDid, revoked}``: the grant withdrawn, and every credential revoked (the grant and
+    each link under it)."""
     audience = f"{_trim(helix_url)}/v1/consent/withdrawals"
     response = _post(http, audience, _signed_request({"consentId": consent_id}, signer, CONSENT_WITHDRAWAL_TYP, audience, now))
     answer = _body(response)
@@ -183,6 +185,7 @@ def withdraw_consent(helix_url: str, signer: Signer, consent_id: str, *, http: O
 
 
 _PAGE_PATH = re.compile(r"^(.*)/consent/([^/]+)$")
+_RESULT_PATH = "/v1/consent/requests/"
 
 
 def consent_result_url(authorization_url: str) -> str:
@@ -200,11 +203,12 @@ def consent_result_url(authorization_url: str) -> str:
 def helix_url_of(authorization_url: str) -> str:
     """The API base URL of the Helix deployment whose consent page ``authorization_url`` is."""
     result = consent_result_url(authorization_url)
-    return result[: result.index("/v1/consent/requests/")]
+    return result[: result.index(_RESULT_PATH)]
 
 
 def fetch_consent_result(authorization_url: str, http: Optional[Http] = None) -> Dict[str, Any]:
-    """``GET /v1/consent/requests/:id`` for the request ``authorization_url`` names."""
+    """``GET /v1/consent/requests/:id`` for the request ``authorization_url`` names. Returns
+    ``{id, status, expiresAt}`` and, once approved, ``consentId`` (the grant's id: what a withdrawal names) and ``hop``."""
     response = _http(http).get(consent_result_url(authorization_url), timeout=10)
     answer = _body(response)
     if response.status_code >= 300:
@@ -217,9 +221,10 @@ def _did_key_only(did: str) -> Optional[Mapping[str, Any]]:
 
 
 def verify_consent_hop(value: Any, agent_did: str, service_did: str, now: Optional[float] = None) -> Dict[str, Any]:
-    """The root hop the consent page signed, checked before the agent stores or carries it: a §6.10 hop whose
-    issuer is a did:key and whose proof verifies from that DID alone, delegating to ``agent_did`` at
-    ``service_did`` as a root, not yet expired. Raises ConsentFlowError."""
+    """The grant the consent page signed, checked before the agent keeps or carries it: a §6.10 link whose
+    issuer is a did:key and whose proof verifies from that DID alone (no lookup, no hosting), delegating to
+    ``agent_did`` at ``service_did`` as a first link, not yet expired, and (where it says who it acts for) on
+    behalf of the user who signed it. Raises ConsentFlowError."""
 
     def invalid(message: str) -> ConsentFlowError:
         return ConsentFlowError(ConsentReasons.HOP_INVALID, message)
@@ -238,6 +243,12 @@ def verify_consent_hop(value: Any, agent_did: str, service_did: str, now: Option
     evaluation = evaluate_delegation_chain([hop], resource=service_did, now_ms=int(now_s * 1000))
     if not evaluation.ok:
         raise invalid(f"the hop is not a valid root: {', '.join(evaluation.reasons)}")
+    origin = link_origin_problems([hop])
+    if origin:
+        raise invalid(f"the hop does not say who it acts for: {'; '.join(origin)}")
+    issuer_type = hop["credentialSubject"].get("issuerType")
+    if issuer_type is not None and issuer_type != "user":
+        raise invalid(f"a grant is issued by a user, not by {issuer_type}")
     proof = verify_data_integrity(hop, _did_key_only)
     if not proof.ok:
         raise invalid(f"the user's signature does not verify: {proof.reason}")
@@ -258,20 +269,15 @@ def await_consent_hop(
     sleep: Callable[[float], None] = time.sleep,
 ) -> Dict[str, Any]:
     """Agent side: polls the consent request the (verified) ``authorization_url`` names until the user decided.
-    Returns ``{consentId, hop, windowUntil, helixUrl}``; raises when declined, expired or too slow."""
+    Returns ``{consentId, hop, helixUrl}`` (the grant's id, the grant once checked, Helix's API base URL); raises
+    when declined, expired or too slow."""
     deadline = time.time() + timeout_seconds
     while True:
         result = fetch_consent_result(authorization_url, http)
         status = result.get("status")
         if status == "approved" and result.get("hop") is not None and result.get("consentId") is not None:
             hop = verify_consent_hop(result["hop"], agent_did, service_did)
-            window = result.get("windowUntil")
-            return {
-                "consentId": result["consentId"],
-                "hop": hop,
-                "windowUntil": window if isinstance(window, int) else int(_parse_time(hop["validUntil"]) or 0),
-                "helixUrl": helix_url_of(authorization_url),
-            }
+            return {"consentId": result["consentId"], "hop": hop, "helixUrl": helix_url_of(authorization_url)}
         if status in ("denied", "expired"):
             raise ConsentFlowError(ConsentReasons.NOT_APPROVED, f"the consent request is {status}", 403)
         if time.time() >= deadline:
@@ -279,115 +285,304 @@ def await_consent_hop(
         sleep(interval_seconds)
 
 
-_RENEWAL_REASONS = {
-    "CONSENT_STEP_UP_REQUIRED": ConsentReasons.STEP_UP_REQUIRED,
-    "CONSENT_WINDOW_ENDED": ConsentReasons.WINDOW_ENDED,
-    "CONSENT_WITHDRAWN": ConsentReasons.WITHDRAWN,
-}
-
-
-def renew_consent_hop(
-    helix_url: str,
-    consent_id: str,
-    signer: Signer,
+def find_consent_grants(
+    agent_did: str,
     service_did: str,
+    signer: Signer,
     *,
-    allowed_action: Optional[Sequence[str]] = None,
+    authorization_url: Optional[str] = None,
+    helix_url: Optional[str] = None,
+    service_user_id: Optional[str] = None,
     http: Optional[Http] = None,
     now: Optional[float] = None,
-) -> Dict[str, Any]:
-    """Agent side: ``POST /v1/consent/renewals``. Returns ``{hop, windowUntil}``; the fresh hop is checked like the first."""
-    audience = f"{_trim(helix_url)}/v1/consent/renewals"
-    body: Dict[str, Any] = {"consentId": consent_id}
-    if allowed_action is not None:
-        body["allowedAction"] = list(allowed_action)
-    response = _post(http, audience, _signed_request(body, signer, CONSENT_RENEWAL_TYP, audience, now))
+) -> List[Dict[str, Any]]:
+    """Agent side: ``POST /v1/consent/grants``. The live grants a user gave this agent at ``service_did``, newest
+    first, each checked like a new one (:func:`verify_consent_hop`); one that does not pass is left out. This is
+    how an agent gets its grant back after a restart: nothing is kept in a file.
+
+    ``signer`` is the agent's Signer: only grants given to the signing agent are returned, and ``agent_did`` must
+    be its DID. ``authorization_url`` is the consent page URL of a challenge the service just answered with: the
+    grants that already cover what that request asks, for that user (Helix's address is read from it). Without
+    it: ``helix_url`` (Helix's API base URL) and ``service_user_id`` (the service's own id for the user)."""
+    now_s = now if now is not None else time.time()
+    body: Dict[str, Any]
+    if authorization_url is not None:
+        result = consent_result_url(authorization_url)
+        at = result.index(_RESULT_PATH)
+        base = result[:at]
+        body = {"requestId": unquote(result[at + len(_RESULT_PATH):])}
+    else:
+        if helix_url is None or service_user_id is None:
+            raise ConsentFlowError(ConsentReasons.LOOKUP_REFUSED, "find_consent_grants needs authorization_url, or helix_url and service_user_id")
+        base = _trim(helix_url)
+        body = {"serviceDid": service_did, "serviceUserId": service_user_id}
+    audience = f"{base}/v1/consent/grants"
+    response = _post(http, audience, _signed_request(body, signer, CONSENT_LOOKUP_TYP, audience, now_s))
     answer = _body(response)
     if response.status_code >= 300:
-        error = answer.get("error") if isinstance(answer, Mapping) else None
-        code = error.get("code") if isinstance(error, Mapping) else None
-        raise _refusal(_RENEWAL_REASONS.get(str(code), ConsentReasons.RENEWAL_REFUSED), "Helix refused the renewal", response.status_code, answer)
-    hop = verify_consent_hop(answer.get("hop") if isinstance(answer, Mapping) else None, signer.did, service_did, now)
-    window = answer.get("windowUntil")
-    return {"hop": hop, "windowUntil": window if isinstance(window, int) else int(_parse_time(hop["validUntil"]) or 0)}
+        raise _refusal(ConsentReasons.LOOKUP_REFUSED, "Helix refused the grant lookup", response.status_code, answer)
+    found = answer.get("grants") if isinstance(answer, Mapping) else None
+    grants: List[Dict[str, Any]] = []
+    for candidate in found if isinstance(found, list) else []:
+        try:
+            grants.append(verify_consent_hop(candidate, agent_did, service_did, now_s))
+        except Exception:  # noqa: BLE001 - not a grant this agent can carry here: left out, as if Helix had not returned it
+            continue
+    return grants
 
 
-def renew_before(valid_until: Union[str, datetime], margin_seconds: float = DEFAULT_RENEW_MARGIN_SECONDS, now: Optional[float] = None) -> float:
-    """When to renew a hop valid until ``valid_until``: ``margin_seconds`` before it ends, never before now (seconds since the epoch)."""
-    until = valid_until.timestamp() if isinstance(valid_until, datetime) else _parse_time(valid_until)
-    if until is None:
-        raise ConsentFlowError(ConsentReasons.HOP_INVALID, "validUntil is not a date-time")
-    current = now if now is not None else time.time()
-    return max(current, until - margin_seconds)
+@dataclass
+class ConsentPrompt:
+    """What the user is asked to open, from a challenge whose signature was checked."""
+
+    #: The Helix consent page for this request.
+    authorization_url: str
+    scopes: List[str]
+    #: Unix seconds: when the service stops waiting for this request.
+    expires_at: int
+    #: The service's own words for the request.
+    message: str
 
 
-class ConsentHopKeeper:
-    """Keeps an agent's consent hop for one service: stores the root hop in the CredentialStore (where
-    ``present_chain(invocation_target=…)`` finds it) and renews it when :func:`renew_before` says so, as long
-    as the consented window allows. :meth:`chain` is what a request carries."""
+@dataclass(frozen=True)
+class ConsentGrantKey:
+    """Which user's grants, at which service. ``user`` is the app's own name for the user; omitted, the one user
+    of a single-user agent."""
 
-    def __init__(
-        self,
-        store: CredentialStore,
-        signer: Signer,
-        service_did: str,
-        consent: Mapping[str, Any],
-        *,
-        margin_seconds: float = DEFAULT_RENEW_MARGIN_SECONDS,
-        http: Optional[Http] = None,
-        clock: Callable[[], float] = time.time,
-    ) -> None:
-        self._store = store
-        self._signer = signer
-        self._service_did = service_did
-        self._consent = dict(consent)
-        self._margin = margin_seconds
-        self._http = http
-        self._clock = clock
-        self._hop: Dict[str, Any] = dict(consent["hop"])
-        store.add_hop(self._hop)
+    service_did: str
+    user: Optional[str] = None
 
-    @property
-    def hop(self) -> Dict[str, Any]:
-        return self._hop
 
-    @property
-    def consent_id(self) -> str:
-        return str(self._consent["consentId"])
+class ConsentGrants:
+    """The grants an agent holds, in memory, per user and service. Nothing is written anywhere: after a restart
+    :func:`call_with_consent` reads a grant back from Helix the first time a service asks for one. A grant past
+    its ``validUntil`` is forgotten. ``clock`` answers seconds since the epoch (default ``time.time``)."""
 
-    def current(self) -> Dict[str, Any]:
-        """The current hop, renewed first when it is due and the window still allows it."""
-        now = self._clock()
-        window_end = float(self._consent["windowUntil"])
-        until = _parse_time(self._hop.get("validUntil")) or 0.0
-        if now >= renew_before(self._hop["validUntil"], self._margin, now) and now < window_end and until < window_end:
-            self.renew()
-        return self._hop
+    def __init__(self, *, clock: Optional[Callable[[], float]] = None) -> None:
+        self._grants: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._pending: Dict[Tuple[str, str], ConsentPrompt] = {}
+        self._clock = clock if clock is not None else time.time
 
-    def renew(self, allowed_action: Optional[Sequence[str]] = None) -> Dict[str, Any]:
-        """Renews now: the new hop replaces the old one in the store."""
-        renewed = renew_consent_hop(
-            str(self._consent["helixUrl"]),
-            self.consent_id,
-            self._signer,
-            self._service_did,
-            allowed_action=allowed_action,
-            http=self._http,
-            now=self._clock(),
+    @staticmethod
+    def _key(key: ConsentGrantKey) -> Tuple[str, str]:
+        return (key.service_did, key.user if key.user is not None else "")
+
+    def get(self, key: ConsentGrantKey) -> Optional[Dict[str, Any]]:
+        """The grant held for this user at this service, while it is still valid."""
+        name = self._key(key)
+        grant = self._grants.get(name)
+        until = _parse_time(grant.get("validUntil")) if grant is not None else None
+        if until is not None and until <= self._clock():
+            del self._grants[name]
+        return self._grants.get(name)
+
+    def put(self, key: ConsentGrantKey, grant: Dict[str, Any]) -> None:
+        """Keeps ``grant`` for this user at this service; a request the user was still deciding on is closed."""
+        name = self._key(key)
+        self._grants[name] = grant
+        self._pending.pop(name, None)
+
+    def drop(self, key: ConsentGrantKey) -> None:
+        """Forgets the grant (the service refused it, or the user withdrew)."""
+        self._grants.pop(self._key(key), None)
+
+    def pending(self, key: ConsentGrantKey) -> Optional[ConsentPrompt]:
+        """The link the user was given and has not answered yet, until the service stops waiting for it."""
+        name = self._key(key)
+        prompt = self._pending.get(name)
+        if prompt is not None and prompt.expires_at <= self._clock():
+            del self._pending[name]
+        return self._pending.get(name)
+
+    def set_pending(self, key: ConsentGrantKey, prompt: Optional[ConsentPrompt]) -> None:
+        """Remembers the link the user was given, or (None) forgets it."""
+        name = self._key(key)
+        if prompt is None:
+            self._pending.pop(name, None)
+        else:
+            self._pending[name] = prompt
+
+
+@dataclass
+class CalledWithConsent:
+    """What :func:`call_with_consent` returns when the call went through."""
+
+    #: The JSON-RPC result of the call.
+    response: Any
+    #: The grant the call carried, when it carried one.
+    grant: Optional[Dict[str, Any]] = None
+    status: str = "ok"
+
+
+@dataclass
+class AuthorizationRequired(ConsentPrompt):
+    """What :func:`call_with_consent` returns when the user has still to decide: the prompt's fields."""
+
+    status: str = "authorization_required"
+
+
+CallWithConsentResult = Union[CalledWithConsent, AuthorizationRequired]
+
+# One store per Signer, kept while the Signer lives: by the Signer's identity, with a weak reference to it.
+_default_grants: Dict[int, Tuple[Callable[[], Any], ConsentGrants]] = {}
+
+
+def _grants_of(signer: Signer, clock: Optional[Callable[[], float]]) -> ConsentGrants:
+    name = id(signer)
+    kept = _default_grants.get(name)
+    if kept is not None and kept[0]() is signer:
+        return kept[1]
+    grants = ConsentGrants(clock=clock)
+    holder: Callable[[], Any]
+    try:
+        holder = weakref.ref(signer, lambda _gone: _default_grants.pop(name, None))
+    except TypeError:
+        # A Signer that cannot be weakly referenced is held itself: its store lasts as long as the process.
+        holder = lambda: signer  # noqa: E731
+    _default_grants[name] = (holder, grants)
+    return grants
+
+
+def _is_refusal(error: BaseException) -> bool:
+    for name in ("status", "http_status", "status_code"):
+        status = getattr(error, name, None)
+        if status is not None:
+            return status in (401, 403)
+    return False
+
+
+def call_with_consent(
+    call: Mapping[str, Any],
+    *,
+    signer: Signer,
+    service_did: str,
+    send: Callable[[Dict[str, Any]], Any],
+    resolve_did: DidResolver,
+    grants: Optional[ConsentGrants] = None,
+    user: Optional[str] = None,
+    on_authorization_required: Optional[Callable[[ConsentPrompt], Any]] = None,
+    wait_for_user: bool = True,
+    timeout_seconds: float = 300.0,
+    interval_seconds: float = 1.0,
+    http: Optional[Http] = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Optional[Callable[[], float]] = None,
+) -> CallWithConsentResult:
+    """One tool call (``{"name", "arguments"?}``) on a user's behalf, with the consent loop inside.
+
+    1. The call is sent with a request proof and the grant held for this user at this service, when there is
+       one. A grant the service refuses is forgotten and the call is sent once more without it.
+    2. When the service answers ``needs_authorization``, its signature on that answer is checked first. Then
+       Helix is asked for a grant the user already gave that covers the request (a restart loses nothing).
+    3. With none, ``on_authorization_required`` gets the link. By default the call waits for the user and sends
+       the call again with the new grant; ``wait_for_user=False`` returns ``authorization_required`` instead,
+       and the next call picks the grant up.
+
+    ``signer`` is the agent's Signer. ``service_did`` is the audience of every proof, and the signer of the
+    service's answers. ``send`` sends one signed ``tools/call`` (``{"method", "params"}``) and returns the
+    JSON-RPC ``result``; it raises when the service refuses the call, and an exception whose ``status``,
+    ``http_status`` or ``status_code`` is 401 or 403 is read as "the service refused the grant". ``resolve_did``
+    resolves the service's DID document, to check its signature on a consent challenge. ``grants`` is where the
+    grants are kept, one per agent process (default: a store kept for this Signer). ``user`` is the app's own
+    name for the user the agent acts for; omitted, the one user of a single-user agent. ``timeout_seconds`` is
+    how long to wait for the user. ``clock`` answers seconds since the epoch.
+
+    Returns :class:`CalledWithConsent` (``status`` ``ok``) or :class:`AuthorizationRequired` (``status``
+    ``authorization_required``). Raises ConsentFlowError when the user declined or did not decide in time, and
+    what ``send`` raises when the service refuses the call itself."""
+    now = clock if clock is not None else time.time
+    store = grants if grants is not None else _grants_of(signer, clock)
+    key = ConsentGrantKey(service_did, user)
+    agent_did = signer.did
+
+    def attempt(grant: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], Any]:
+        request = with_request_proof(
+            {"method": "tools/call", "params": dict(call)},
+            signer,
+            audience=service_did,
+            now_ms=int(now() * 1000),
+            chain=None if grant is None else [grant],
         )
-        self._store.remove_hop(str(self._hop["id"]))
-        self._store.add_hop(renewed["hop"])
-        self._hop = renewed["hop"]
-        return self._hop
+        return request, send(request)
 
-    def chain(self) -> List[Dict[str, Any]]:
-        """The chain to carry at this service, root first: here, the one root hop."""
-        return [self.current()]
+    def waiting(prompt: ConsentPrompt) -> AuthorizationRequired:
+        return AuthorizationRequired(prompt.authorization_url, prompt.scopes, prompt.expires_at, prompt.message)
+
+    def send_with(grant: Dict[str, Any]) -> CalledWithConsent:
+        # Sends the call with a grant just obtained; the service has no reason left to ask.
+        store.put(key, grant)
+        return CalledWithConsent(response=attempt(grant)[1], grant=grant)
+
+    held = store.get(key)
+    if held is None:
+        # The user was handed a link earlier: has it been answered?
+        pending = store.pending(key)
+        if pending is not None:
+            result: Optional[Dict[str, Any]]
+            try:
+                result = fetch_consent_result(pending.authorization_url, http)
+            except Exception:  # noqa: BLE001 - Helix no longer knows the request, or did not answer
+                result = None
+            if result is not None and result.get("status") == "approved" and "hop" in result:
+                held = verify_consent_hop(result["hop"], agent_did, service_did, now())
+                store.put(key, held)
+            elif result is None or result.get("status") != "pending":
+                store.set_pending(key, None)
+            else:
+                # Still deciding: the same link, and the service is not asked again.
+                return waiting(pending)
+
+    try:
+        request, response = attempt(held)
+    except Exception as error:
+        if held is None or not _is_refusal(error):
+            raise
+        # The grant ended early (withdrawn, or the service's clock is ahead): forget it and ask as if there were none.
+        store.drop(key)
+        held = None
+        request, response = attempt(None)
+    if not is_needs_authorization(response):
+        return CalledWithConsent(response=response, grant=held)
+
+    # The service's signature over the challenge, checked before its link is trusted or shown.
+    challenge = handle_needs_authorization(response, service_did, resolve_did, request=request, now=now()).challenge
+    if held is not None:
+        store.drop(key)
+    prompt = ConsentPrompt(authorization_url=challenge.authorization_url, scopes=challenge.scopes, expires_at=challenge.expires_at, message=challenge.message)
+    # A grant the user already gave that covers this request: nothing to ask.
+    try:
+        existing = find_consent_grants(agent_did, service_did, signer, authorization_url=prompt.authorization_url, http=http, now=now())
+    except Exception:  # noqa: BLE001 - the lookup is a shortcut: without it the user is asked
+        existing = []
+    if existing:
+        return send_with(existing[0])
+
+    store.set_pending(key, prompt)
+    if on_authorization_required is not None:
+        on_authorization_required(prompt)
+    if wait_for_user is False:
+        return waiting(prompt)
+    try:
+        approved = await_consent_hop(
+            prompt.authorization_url,
+            agent_did,
+            service_did,
+            http=http,
+            interval_seconds=interval_seconds,
+            timeout_seconds=timeout_seconds,
+            sleep=sleep,
+        )
+    except Exception as error:
+        # Declined, expired or timed out: the link is spent either way for this call.
+        if not isinstance(error, ConsentFlowError) or error.reason != ConsentReasons.TIMEOUT:
+            store.set_pending(key, None)
+        raise
+    return send_with(approved["hop"])
 
 
 __all__ = [
-    "CONSENT_REQUEST_TYP", "CONSENT_RENEWAL_TYP", "CONSENT_WITHDRAWAL_TYP", "DEFAULT_RENEW_MARGIN_SECONDS",
-    "ConsentReasons", "ConsentHopKeeper", "await_consent_hop", "consent_result_url", "create_consent_request",
-    "fetch_consent_result", "helix_url_of", "renew_before", "renew_consent_hop", "unsigned_root_grant",
-    "verify_consent_hop", "withdraw_consent",
+    "CONSENT_LOOKUP_TYP", "CONSENT_REQUEST_TYP", "CONSENT_WITHDRAWAL_TYP", "AuthorizationRequired", "CallWithConsentResult",
+    "CalledWithConsent", "ConsentGrantKey", "ConsentGrants", "ConsentPrompt", "ConsentReasons", "await_consent_hop",
+    "call_with_consent", "consent_result_url", "create_consent_request", "fetch_consent_result", "find_consent_grants",
+    "helix_url_of", "unsigned_root_grant", "verify_consent_hop", "withdraw_consent",
 ]

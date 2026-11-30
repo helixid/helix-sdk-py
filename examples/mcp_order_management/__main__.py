@@ -114,9 +114,10 @@ Configuration (environment), the same as the JS sample:
   KYAOS_HELIX_CONSENT_URL KYA-OS (story L3-H): Helix's API base. The challenge's consent page becomes
                           Helix's, where the user's own did:key signs the root hop; a retry's credential is
                           verified in full by the local verifier. Needs SERVICE_DID and SERVICE_SIGNING_KEY.
-                          Optional: KYAOS_CONSENT_WINDOW_SECONDS (default 86400),
-                          KYAOS_CONSENT_HOP_LIFETIME_SECONDS, KYAOS_CONSENT_USER (one-user demo),
-                          KYAOS_CONSENT_SERVICE_NAME (the page's branding)
+                          Optional: KYAOS_CONSENT_WINDOW_SECONDS (the longest the user may allow, default
+                          86400; the user chooses this or less on the page, and the grant is never
+                          renewed), KYAOS_CONSENT_USER (one-user demo), KYAOS_CONSENT_SERVICE_NAME (the
+                          page's branding)
   AUDIT_LOG_FILE        append every audit event as one JSON line to this file, next to (or instead
                         of) the HelixID audit sink; for local runs and the e2e suite
   WELL_KNOWN_MCP        KYA-OS discovery (story L1-D): GET /.well-known/mcp is served whenever SERVICE_DID

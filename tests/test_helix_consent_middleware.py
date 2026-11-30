@@ -52,7 +52,7 @@ class FakeHelix:
     def post(self, url: str, json: Any = None, timeout: float = 0) -> Response:
         self.requests.append(json["request"])
         if url.endswith("/withdrawals"):
-            return Response(200, {"consentId": "c1", "withdrawn": ["c1"], "userDid": "did:key:z", "revoked": []})
+            return Response(200, {"consentId": "c1", "userDid": "did:key:z", "revoked": ["c1"]})
         if self.status >= 300:
             return Response(self.status, {"error": {"code": "X"}})
         return Response(201, {"id": "abc", "authorizationUrl": f"{HELIX}/consent/abc", "resultUrl": "", "expiresAt": 1, "status": "pending"})
@@ -73,16 +73,16 @@ def details(**extra: Any) -> ChallengeInput:
 def test_creates_a_consent_request_per_challenge_for_the_caller() -> None:
     helix = FakeHelix()
     now = [1_795_000_000.0]
-    consent = create_helix_consent(HELIX, SERVICE, SIGNER, 3600, hop_lifetime_seconds=300, display={"serviceName": "Shop"}, return_url="https://shop.example/back", http=helix, now=lambda: now[0])
+    consent = create_helix_consent(HELIX, SERVICE, SIGNER, 3600, display={"serviceName": "Shop"}, return_url="https://shop.example/back", http=helix, now=lambda: now[0])
     assert consent.authorization_url(CONTEXT, details(oauth_subject="user-7")) == f"{HELIX}/consent/abc"
     body = claims(helix.requests[0])
-    assert body["iss"] == SERVICE and body["serviceUserId"] == "user-7" and body["hopLifetimeSeconds"] == 300
+    assert body["iss"] == SERVICE and body["serviceUserId"] == "user-7" and "hopLifetimeSeconds" not in body
     assert body["display"] == {"serviceName": "Shop"} and body["returnUrl"] == "https://shop.example/back"
     assert body["grant"]["credentialSubject"] == {"invoker": AGENT, "invocationTarget": SERVICE, "parentCapability": SERVICE, "allowedAction": ["orders:read"]}
     assert body["grant"]["validUntil"] == "2026-11-18T12:06:40.000Z"
     plain = create_helix_consent(HELIX, SERVICE, SIGNER, 60, service_user_of=lambda d: "u-9", http=helix)
     plain.authorization_url(CONTEXT, details())
-    assert claims(helix.requests[1])["serviceUserId"] == "u-9" and "hopLifetimeSeconds" not in claims(helix.requests[1])
+    assert claims(helix.requests[1])["serviceUserId"] == "u-9" and "display" not in claims(helix.requests[1])
     assert plain.withdraw("c1")["consentId"] == "c1"
     assert claims(helix.requests[2])["consentId"] == "c1"
 

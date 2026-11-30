@@ -121,6 +121,52 @@ app = HelixMcpGate(
 
 `examples/request_proof_demo.py` runs the sign / verify / replay / tamper cycle offline.
 
+### Acting for a user
+
+When a service needs the user's consent it answers the call with a link to
+Helix's consent page. The user chooses there how long to allow the agent
+for, and signs one grant with their own key. `call_with_consent` runs that
+whole loop: it checks the service's signature on the answer, hands you the
+link, waits for the user, and sends the call again with the grant.
+
+```python
+import os, uuid, requests
+from helix_sdk import kyaos
+
+class Refused(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(f"refused: {status}")
+        self.status = status
+
+def send(request):
+    reply = requests.post(
+        "https://your-server.example/mcp",
+        json={"jsonrpc": "2.0", "id": uuid.uuid4().hex, **request},
+        headers={"accept": "application/json, text/event-stream"},
+        timeout=30,
+    )
+    if not reply.ok:
+        raise Refused(reply.status_code)
+    return reply.json()["result"]
+
+result = kyaos.consent.call_with_consent(
+    {"name": "place_order", "arguments": {"item": "tea"}},
+    signer=signer,
+    service_did=os.environ["TARGET_SERVICE"],
+    send=send,
+    resolve_did=resolve_did,  # resolves the service's DID document
+    user="ada",               # your own name for the user; leave out for a one-user agent
+    on_authorization_required=lambda prompt: print(f"Open {prompt.authorization_url} to allow this"),
+)
+```
+
+There is no chain file to create or keep. The grant is held in memory per
+user and service. After a restart the SDK reads it back from Helix the first
+time the service asks. A grant is never renewed: when it ends, or the user
+withdraws it, the user is asked again. Pass `wait_for_user=False` to get a
+result with `status == "authorization_required"` and the `authorization_url`
+back at once; the next call picks the grant up after the user approved.
+
 ## Cross-language parity
 
 The local-signing primitives (`keys.py`, `crypto/common.py`, `proof.py`) are
