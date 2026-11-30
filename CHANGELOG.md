@@ -1,5 +1,32 @@
 # Changelog
 
+## [4.0.0](https://github.com/helixid/helix-sdk-py/compare/helixid-sdk-py-v3.1.0...helixid-sdk-py-v4.0.0) (2026-11-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* the console command is helix (was helix-custody), and HelixCustodialSigner refuses to build without a key.
+* a grant is valid as long as the user chose and is never renewed. renew_consent_hop, renew_before, ConsentHopKeeper, hop_lifetime_seconds and windowUntil are removed.
+* the MCP gate's local verifier requires the two fields on every link by default (require_link_origin); pass False to read chains made before this version.
+* create_helix_audit_sink, create_helix_audit_reporter, HelixClient.record_audit_event and HelixClient.audit_sink are removed (they posted to /v1/audit-log/events), with the wallet's consent.approved event. Audit delivery defaults to best-effort; accept_aap1 is gone.
+
+### Features
+
+* a signing transport for the MCP client; the gate serves /.well-known/mcp ([3cebf2b](https://github.com/helixid/helix-sdk-py/commit/3cebf2b68702e0f54e7f18c0b6623b4d8525c006))
+* consent in one call, grants in memory, no renewal ([9a09fe8](https://github.com/helixid/helix-sdk-py/commit/9a09fe88ed4dbce444f9b238ec9e2d72cb896e44))
+* delegation links say who they act for; the verifier checks the starting agent ([195f58f](https://github.com/helixid/helix-sdk-py/commit/195f58f1ddf866f5900c1b76294d6dacba10e751))
+* hand-offs signed in the SDK, and grants listed by agent or service ([a3a69f5](https://github.com/helixid/helix-sdk-py/commit/a3a69f54e3fbecc00e4673e70d307113fb006184))
+* the delegation depth limit sits in base visas; the verifier and hand_off check it ([788d1b4](https://github.com/helixid/helix-sdk-py/commit/788d1b4d20f3ceb9652b7c6ca4822c2de9816b9b))
+* the gate sends audit by itself, a failed write warns, the old sender is removed ([5906a49](https://github.com/helixid/helix-sdk-py/commit/5906a49f8ab28686476511c7434994812c400cf0))
+* two variables per agent, no key id; the command is helix; the gate connects its report hook ([ebedb17](https://github.com/helixid/helix-sdk-py/commit/ebedb1745a079a45120ffed986a2cbd741ae9002))
+* **verifier:** accept the status list signed by the controller of the agent's DID document ([4886555](https://github.com/helixid/helix-sdk-py/commit/4886555baf26533cd0e6861a25674b82a2cc7da9))
+
+
+### Documentation
+
+* install section, Helix-held key first, no audit set-up, stale custody text removed ([5b27ac3](https://github.com/helixid/helix-sdk-py/commit/5b27ac3b17bc1eeca8eb4e811814a664abbe6d13))
+* max delegation depth is written into each base visa ([246ce5f](https://github.com/helixid/helix-sdk-py/commit/246ce5fe5df2c562125e22398d4b625bf49b904d))
+
 ## [3.1.0](https://github.com/helixid/helix-sdk-py/compare/helixid-sdk-py-v3.0.0...helixid-sdk-py-v3.1.0) (2026-11-26)
 
 
