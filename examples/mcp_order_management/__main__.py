@@ -8,18 +8,22 @@
 Configuration (environment), the same as the JS sample:
   PORT, HOST            listen address (default 3700 on 127.0.0.1)
   MCP_RESOURCE          public URL of the MCP endpoint (default http://localhost:$PORT/mcp); the OAuth audience
-  HELIX_API_URL         HelixID API the audit trail writes to. Required whenever HELIX_API_KEY
-  HELIX_API_KEY         is set: there is deliberately no default URL. Never on the request path. The
-                        key turns on the audit trail (KYA-OS typed events), whose producer is this
-                        server, so it also needs SERVICE_DID.
+  HELIX_API_KEY         this service's API key. Turns on the audit the gate sends by itself (KYA-OS
+                        typed events to the recorder, POST /v1/audit/submissions), which names this
+                        server as its producer, so it also needs SERVICE_DID. Never on the request path.
+                        Audit goes to https://api.helixid.dev, and also to HELIX_API_URL when that is
+                        set to another address (a self-hosted Helix server).
+  HELIX_API_URL         a second HelixID API the audit is also written to
+  DEFAULT_HELIX_API_URL replaces https://api.helixid.dev, for local testing and development: set it to
+                        your local server so nothing is sent to the hosted API
   AUDIT_INCLUDE_TOOL_NAMES=1
                         record tool names (`action.name`) in audit events; off by default, a tool
                         name being a caller-presented reference
-  AUDIT_DELIVERY        required (default): each event's recorder receipt before the call goes on;
-                        buffered: a durable outbox (AUDIT_OUTBOX_DIR) delivered in the background;
-                        best-effort: only with AUDIT_ACCEPT_AAP1=1
-  AUDIT_OUTBOX_DIR      buffered delivery's durable outbox directory (AUDIT_OUTBOX=memory asks for the
-                        ephemeral one, which buffered delivery refuses at startup)
+  AUDIT_DELIVERY        best-effort (default): a failed audit write is a warning and the call runs;
+                        required: each event's recorder receipt is obtained before the call goes on,
+                        and the call is refused without it; buffered: events go to a durable outbox
+                        (AUDIT_OUTBOX_DIR) and are delivered in the background
+  AUDIT_OUTBOX_DIR      buffered delivery's durable outbox directory
   SERVICE_DID           this server's DID: the KYA-OS door (story F-2). Every tool call that carries
                         a request proof in _meta["org.kya-os/request-proof"] (and its delegation chain
                         in _meta["org.kya-os/delegation-chain"]) is verified in-process against this
@@ -110,9 +114,10 @@ Configuration (environment), the same as the JS sample:
   KYAOS_HELIX_CONSENT_URL KYA-OS (story L3-H): Helix's API base. The challenge's consent page becomes
                           Helix's, where the user's own did:key signs the root hop; a retry's credential is
                           verified in full by the local verifier. Needs SERVICE_DID and SERVICE_SIGNING_KEY.
-                          Optional: KYAOS_CONSENT_WINDOW_SECONDS (default 86400),
-                          KYAOS_CONSENT_HOP_LIFETIME_SECONDS, KYAOS_CONSENT_USER (one-user demo),
-                          KYAOS_CONSENT_SERVICE_NAME (the page's branding)
+                          Optional: KYAOS_CONSENT_WINDOW_SECONDS (the longest the user may allow, default
+                          86400; the user chooses this or less on the page, and the grant is never
+                          renewed), KYAOS_CONSENT_USER (one-user demo), KYAOS_CONSENT_SERVICE_NAME (the
+                          page's branding)
   AUDIT_LOG_FILE        append every audit event as one JSON line to this file, next to (or instead
                         of) the HelixID audit sink; for local runs and the e2e suite
   WELL_KNOWN_MCP        KYA-OS discovery (story L1-D): GET /.well-known/mcp is served whenever SERVICE_DID
@@ -129,6 +134,7 @@ import json
 import os
 import re
 import sys
+import threading
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, NoReturn, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -157,10 +163,9 @@ from helix_mcp_middleware import (
     WellKnownMcpConfig,
     WellKnownMcpError,
     auth0,
-    create_helix_audit_delivery,
+    create_gate_audit,
     create_kyaos,
     create_local_verifier,
-    create_mcp_audit_trail,
     create_needs_authorization,
     create_revocation_signal_client,
     create_well_known_mcp,
@@ -177,7 +182,7 @@ from .app import create_order_app
 from .downstream import FORWARD_TOOL, DownstreamOptions
 from .levels import LEVEL_VARIABLES, describe_level_settings, read_level_settings
 from .demo_authorizer import demo_retry_authorizer
-from .consent_env import consent_from_settings, describe_consent, read_consent_settings
+from .consent_env import consent_from_settings, describe_consent, read_consent_settings, require_consent_for
 from .orders import TOOL_SCOPES
 
 L3C_SETTINGS = (
@@ -708,12 +713,9 @@ def main() -> None:
         fail(f"PORT must be a number, got {env.get('PORT')!r}")
     host = env.get("HOST", "127.0.0.1")
     resource = env.get("MCP_RESOURCE") or f"http://localhost:{port}/mcp"
-    api_url, api_key, service_did = env.get("HELIX_API_URL"), env.get("HELIX_API_KEY"), env.get("SERVICE_DID")
+    api_key, service_did = env.get("HELIX_API_KEY"), env.get("SERVICE_DID")
     demo = env.get("DEMO_MODE") == "1"
 
-    if api_key and not api_url:
-        # An audit sink given only an API key would talk to the hosted production API.
-        fail("HELIX_API_KEY is set but HELIX_API_URL is not; set HELIX_API_URL explicitly (e.g. a local server)")
     if demo and host not in ("127.0.0.1", "localhost", "::1"):
         fail("DEMO_MODE accepts fixed tokens and is only allowed on a loopback HOST")
     issuers = oauth_issuers_from_env(env, resource)
@@ -725,31 +727,28 @@ def main() -> None:
         service_did=service_did or None,
         on_audit_error=lambda error: print("audit write failed:", error, file=sys.stderr),
     )
-    audit = None
-    if api_url and api_key:
-        # The audit trail is the only thing that talks to the Helix API, and never on the request path.
+    # The audit the gate sends by itself: HELIX_API_KEY is all it asks for. Built here, not left to the
+    # gate, so the sample can record its outbound calls on the same trail (one source, one sequence).
+    gate_audit = None
+    delivery = env.get("AUDIT_DELIVERY") or "best-effort"
+    if api_key:
         if not service_did:
-            fail("HELIX_API_KEY writes audit events, whose producer is this server: set SERVICE_DID")
-        # A-2: delivery to the HelixID recorder (POST /v1/audit/submissions).
-        delivery = env.get("AUDIT_DELIVERY") or "required"
+            fail("HELIX_API_KEY turns on the audit trail, whose events name this server: set SERVICE_DID")
+        if delivery not in ("required", "buffered", "best-effort"):
+            fail(f"AUDIT_DELIVERY must be best-effort, required or buffered (got {delivery})")
         try:
-            reporter = create_helix_audit_delivery(
-                api_url,
-                api_key,
+            gate_audit = create_gate_audit(
+                service_did=service_did,
+                env=env,
                 delivery=delivery,
+                include_tool_names=env.get("AUDIT_INCLUDE_TOOL_NAMES") == "1",
                 outbox_dir=env.get("AUDIT_OUTBOX_DIR") or None,
-                outbox="memory" if env.get("AUDIT_OUTBOX") == "memory" else None,
-                accept_aap1=env.get("AUDIT_ACCEPT_AAP1") == "1",
-                on_delivery_failure=lambda error, _event: print("audit delivery failed:", error, file=sys.stderr),
             )
         except ValueError as error:
             fail(f"audit delivery refused: {error}")
-        audit = create_mcp_audit_trail(
-            reporter,
-            service_did,
-            include_tool_names=env.get("AUDIT_INCLUDE_TOOL_NAMES") == "1",
-        )
-        # The gate's decisions and the call lifecycle share one trail (one source, one sequence).
+    audit = gate_audit.trail if gate_audit is not None else None
+    # The gate's decisions and the call lifecycle share one trail.
+    if audit is not None:
         auth.audit_sink = audit.tool_audit_sink()
     if env.get("AUDIT_LOG_FILE"):
         auth.audit_sink = _file_audit_sink(env["AUDIT_LOG_FILE"], auth.audit_sink)
@@ -768,6 +767,13 @@ def main() -> None:
         except ValueError as error:
             fail(str(error))
         auth = replace(auth, **levels)
+        # With Helix consent on, every tool needs the user's consent (its own base visas do not cover it).
+        try:
+            consent_on = read_consent_settings(env) is not None
+        except ValueError:
+            consent_on = False  # reported where the consent layer is built
+        if consent_on:
+            auth = replace(auth, tools=require_consent_for(auth.tools, TOOL_SCOPES))
         # Story L3-D: downstream calls forwarding an agent's delegation, verified by the same verifier.
         setting = (env.get("KYAOS_FORWARDERS") or "").strip().lower()
         forwarders = [] if setting == "none" else "*" if setting == "*" else did_list(env, "KYAOS_FORWARDERS")
@@ -828,15 +834,17 @@ def main() -> None:
         print(f"  Revocation:  list proofs verified, cache {cache}, signals {' + '.join(c for c in channels if c) or 'off'}")
     print(f"  OAuth:       {'DEMO tokens demo-reader, demo-admin, demo-agent, demo-agent-2' if demo else ', '.join(i.issuer for i in issuers) or 'off'}")
     audits = [
-        f"{api_url}/v1/audit-log/events (KYA-OS typed events; tool names {'recorded' if audit.include_tool_names else 'withheld'})" if audit else "",
+        f"{' + '.join(gate_audit.urls)} (KYA-OS recorder, {delivery} delivery; tool names {'recorded' if audit.include_tool_names else 'withheld'})"
+        if gate_audit is not None and audit is not None
+        else "",
         f"file {env['AUDIT_LOG_FILE']}" if env.get("AUDIT_LOG_FILE") else "",
     ]
-    print(f"  Audit:       {' + '.join(a for a in audits if a) or 'off (set HELIX_API_URL + HELIX_API_KEY + SERVICE_DID, or AUDIT_LOG_FILE)'}")
+    print(f"  Audit:       {' + '.join(a for a in audits if a) or 'off (set HELIX_API_KEY + SERVICE_DID, or AUDIT_LOG_FILE)'}")
     path = urlsplit(resource).path.rstrip("/")
     print(f"  Identity:    {identity.public_origin + path + '/{did,card}.json' if identity else 'off (set PUBLIC_ORIGIN)'}")
     consent_settings = read_consent_settings(env)
     if consent_settings is not None:
-        print(f"  Consent:     needs_authorization challenges to Helix's consent page (story L3-H): {describe_consent(consent_settings)}; retries verified by the local verifier")
+        print(f"  Consent:     needs_authorization challenges to Helix's consent page (story L3-H): {describe_consent(consent_settings)}; every tool needs the user's consent; retries verified by the local verifier")
     elif auth.needs_authorization is not None:
         store = "in redis (KYAOS_REDIS_URL)" if read_nonce_store_config(env).kind == "redis" else "in memory"
         retries = "checked structurally (DEMO_MODE, no signature verification)" if demo else "refused until a verifier is wired in"
@@ -860,6 +868,9 @@ def main() -> None:
     outbound = f"forward_lookup_order to {downstream.url}{' (advisory headers on)' if downstream.advisory_headers else ''}" if downstream else "off (set KYAOS_DOWNSTREAM_URL)"
     print(f"  Downstream:  {outbound}; forwards accepted from {accepted}")
     sys.stdout.flush()
+    if gate_audit is not None:
+        # Prints `HelixID: audit OK`, or the exact reason it is not; never delays or stops the server.
+        threading.Thread(target=gate_audit.check, name="helix-audit-check", daemon=True).start()
     if signals is not None and signals.events_url:
         signals.start()
     try:

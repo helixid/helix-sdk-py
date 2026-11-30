@@ -57,7 +57,7 @@ from helix_mcp_middleware import (
 )
 from helix_mcp_middleware.errors import LevelError, ToolScopeError
 
-from mcp_proof_helpers import NOW_MS, fixture_signer, fixture_verifier_options, have_verifier_fixtures, load_environment, proof_meta, valid_chain
+from mcp_proof_helpers import NOW_MS, card_for, fixture_signer, fixture_verifier_options, have_verifier_fixtures, load_environment, proof_meta, valid_chain
 
 EMPTY_LIST = "H4sIAAAAAAAC_2NgwA8ArVUKGSAAAAA"
 needs_fixtures = pytest.mark.skipif(not have_verifier_fixtures(), reason="helix-core verifier fixtures not found")
@@ -110,42 +110,6 @@ def _hop(env: Dict[str, Any], label: str, **spec: Any) -> Dict[str, Any]:
             },
         },
     )
-
-
-def _card_for(env: Dict[str, Any], did: str, capabilities: List[str], responsible_party: str) -> Dict[str, Any]:
-    card = copy.deepcopy(env["cards"]["attested"])
-    card.update(id=did, kid=f"{did}#key-1", responsibleParty=responsible_party)
-    card["capabilities"] = [
-        {
-            "name": capability,
-            "attestations": [
-                {
-                    "vc": _sign(
-                        env,
-                        "helix",
-                        {
-                            "@context": ["https://www.w3.org/ns/credentials/v2", "https://helixid.io/contexts/v1"],
-                            "id": f"urn:uuid:00000000-0000-4000-8000-0000000d30{index:02d}",
-                            "type": ["VerifiableCredential", "CapabilityAttestationCredential"],
-                            "issuer": env["keys"]["helix"]["did"],
-                            "validFrom": "2026-01-01T00:00:00Z",
-                            "validUntil": "2026-12-31T00:00:00Z",
-                            "credentialSubject": {"id": did, "capability": capability},
-                            "credentialStatus": {
-                                "id": f"https://helix.example/status/1#{5 + index}",
-                                "type": "BitstringStatusListEntry",
-                                "statusPurpose": "revocation",
-                                "statusListIndex": str(5 + index),
-                                "statusListCredential": "https://helix.example/status/1",
-                            },
-                        },
-                    )
-                }
-            ],
-        }
-        for index, capability in enumerate(capabilities)
-    ]
-    return card
 
 
 def _service_b() -> Dict[str, Any]:
@@ -330,7 +294,7 @@ class TestForwarding:
         return DelegationContext(agent_did=self.did("parent"), chain=[self.chain[0], self.to_a()], scopes=["read:orders", "write:orders"])
 
     def test_redelegation_attenuating_hop_holds(self) -> None:
-        cards = {self.A: _card_for(self.env, self.A, ["read:orders", "write:orders"], self.did("owner"))}
+        cards = {self.A: card_for(self.env, self.A, ["read:orders", "write:orders"], self.did("owner"))}
         headers = self.sent(context=self.delegated(), redelegate=lambda context, target: self.own(["read:orders"]))
         result = verify_inbound_delegation_headers(headers, self.verifier_b(cards=cards), forwarders=[self.A])
         assert result.ok, result.reasons
@@ -347,7 +311,7 @@ class TestForwarding:
             self.sent(redelegate=lambda context, target: self.own(["read:orders"]))
         broad = [self.chain[0], self.to_a(), self.own(["read:orders", "admin:all"])]
         headers, _ = build_outbound_delegation("https://b.helix.test/mcp", DelegationContext(self.did("parent"), broad, ["read:orders"]), fixture_signer(self.env, "service"), clock=lambda: NOW_MS)
-        cards = {self.A: _card_for(self.env, self.A, ["read:orders"], self.did("owner"))}
+        cards = {self.A: card_for(self.env, self.A, ["read:orders"], self.did("owner"))}
         result = verify_inbound_delegation_headers(headers, self.verifier_b(cards=cards), forwarders=[self.A])
         assert (result.ok, result.reasons) == (False, ["attenuation_violation"])
 

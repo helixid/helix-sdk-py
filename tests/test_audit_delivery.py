@@ -5,8 +5,9 @@
 #    http://www.apache.org/licenses/LICENSE-2.0
 """Story A-2 in the Python SDK and middleware: the recorder client, the
 outboxes (the reference contract, restart durability, dead letters), the
-delivery modes (required by default, buffered refusing an ephemeral outbox,
-best-effort only with AAP-1 accepted), and the audited tool wrappers."""
+delivery modes (best-effort by default: a failed write warns and the record
+goes on; required failing closed; buffered refusing an ephemeral outbox), the
+recorder check behind the startup line, and the audited tool wrappers."""
 
 from __future__ import annotations
 
@@ -21,6 +22,8 @@ import pytest
 
 from helix_sdk.audit import (
     AUDIT_BINDING_MCP,
+    AUDIT_WARNING_INTERVAL_MS,
+    DEFAULT_AUDIT_DELIVERY,
     AuditDeliveryConfigError,
     AuditDeliveryError,
     AuditDeliverySink,
@@ -36,6 +39,8 @@ from helix_sdk.audit import (
     assert_audit_outbox_contract,
     assert_entry_binds_submission,
     audit_event_digest,
+    audit_failure_reason,
+    audit_failure_warner,
     audit_submission_wire,
     create_audit_delivery,
     evaluate_audit_outbox_provider_contract,
@@ -188,6 +193,69 @@ def test_the_default_http_client_is_requests(monkeypatch: pytest.MonkeyPatch) ->
     assert HttpAuditRecorderClient("https://api.example.com", "k").submit(AuditRecorderSubmission(producer_event=event_of("r")))["core"]["sequence"] == "1"
 
 
+# -- recorder check ----------------------------------------------------------------
+
+
+class Unreachable:
+    def post(self, *args: Any, **kwargs: Any) -> Any:
+        raise ConnectionError("fetch failed")
+
+
+def test_check_asks_post_v1_audit_check_for_the_producer_and_records_nothing() -> None:
+    http = FakeHttp(FakeResponse(200, {"ok": True}))
+    client = HttpAuditRecorderClient("https://api.example.com/", "k1", http=http)
+    assert client.check("did:web:orders.example.com") is None
+    assert client.base_url == "https://api.example.com"
+    assert HttpAuditRecorderClient("https://api.example.com//", "k1").base_url == "https://api.example.com"
+    assert len(http.calls) == 1
+    assert http.calls[0]["url"] == "https://api.example.com/v1/audit/check"
+    assert http.calls[0]["headers"] == {"authorization": "Bearer k1"}
+    assert http.calls[0]["json"] == {"producer": "did:web:orders.example.com"}
+    assert http.calls[0]["timeout"] == 5.0
+
+
+@pytest.mark.parametrize(
+    "http,message,status,code",
+    [
+        (Unreachable(), "https://api.example.com could not be reached", None, None),
+        (FakeHttp(FakeResponse(401, {"error": {"code": "API_KEY_INVALID"}})), "https://api.example.com refused the API key (401)", 401, "API_KEY_INVALID"),
+        (FakeHttp(FakeResponse(403, {"error": {"code": "ACCOUNT_AUTH_REQUIRED"}})), "https://api.example.com refused the API key (403)", 403, "ACCOUNT_AUTH_REQUIRED"),
+        (FakeHttp(FakeResponse(403, {})), "this API key cannot write audit for did:web:orders.example.com (403)", 403, None),
+        (
+            FakeHttp(FakeResponse(403, {"error": {"code": "AUDIT_UNAUTHORIZED_SUBMISSION"}})),
+            "this API key cannot write audit for did:web:orders.example.com (403)",
+            403,
+            "AUDIT_UNAUTHORIZED_SUBMISSION",
+        ),
+        (FakeHttp(FakeResponse(404, ValueError("not json"))), "https://api.example.com/v1/audit/check answered 404", 404, None),
+        (FakeHttp(FakeResponse(503, {"error": {"code": "AUDIT_JOURNAL_FAILURE"}})), "https://api.example.com/v1/audit/check answered 503 AUDIT_JOURNAL_FAILURE", 503, "AUDIT_JOURNAL_FAILURE"),
+        (FakeHttp(FakeResponse(500, {"error": {"code": 7}})), "https://api.example.com/v1/audit/check answered 500", 500, None),
+    ],
+)
+def test_check_names_the_exact_reason(http: Any, message: str, status: Optional[int], code: Optional[str]) -> None:
+    with pytest.raises(AuditDeliveryError) as raised:
+        HttpAuditRecorderClient("https://api.example.com", "k", http=http).check("did:web:orders.example.com")
+    assert str(raised.value) == message
+    assert raised.value.status == status
+    assert raised.value.code == code
+
+
+def test_check_chains_the_cause_of_an_unreachable_recorder_into_the_reason() -> None:
+    with pytest.raises(AuditDeliveryError) as raised:
+        HttpAuditRecorderClient("https://api.example.com", "k", http=Unreachable()).check("did:web:x")
+    assert isinstance(raised.value.__cause__, ConnectionError)
+    assert audit_failure_reason(raised.value) == "https://api.example.com could not be reached: fetch failed"
+
+
+def test_check_uses_requests_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    import requests
+
+    calls: List[str] = []
+    monkeypatch.setattr(requests, "post", lambda url, json, headers, timeout: (calls.append(url), FakeResponse(204, None))[1])
+    assert HttpAuditRecorderClient("https://api.example.com", "k").check("did:web:x") is None
+    assert calls == ["https://api.example.com/v1/audit/check"]
+
+
 # -- outboxes ----------------------------------------------------------------------
 
 
@@ -286,17 +354,16 @@ def test_delivery_refuses_misconfiguration_at_startup() -> None:
         create_audit_delivery(recorder, delivery="buffered")
     with pytest.raises(AuditDeliveryConfigError, match="ephemeral outbox is refused"):
         create_audit_delivery(recorder, delivery="buffered", outbox=MemoryAuditOutbox())
-    with pytest.raises(AuditDeliveryConfigError, match="AAP-1 only"):
-        create_audit_delivery(recorder, delivery="best-effort")
-    assert create_audit_delivery(recorder).delivery == "required"
-    assert create_audit_delivery(recorder).profile == "AAP-2"
-    assert create_audit_delivery(recorder, delivery="best-effort", accept_aap1=True).profile == "AAP-1"
+    assert DEFAULT_AUDIT_DELIVERY == "best-effort"
+    assert create_audit_delivery(recorder).delivery == "best-effort"
+    assert create_audit_delivery(recorder).profile == "AAP-1"
+    assert create_audit_delivery(recorder, delivery="required").profile == "AAP-2"
 
 
 def test_required_delivery_returns_the_receipt_and_fails_without_one() -> None:
     recorder = FakeRecorder()
     failures: List[BaseException] = []
-    trail = trail_over(create_audit_delivery(recorder, ledger_id="ledger_x", expected_ledger_epoch_id="epoch-1", on_delivery_failure=lambda e, _ev: failures.append(e)))
+    trail = trail_over(create_audit_delivery(recorder, delivery="required", ledger_id="ledger_x", expected_ledger_epoch_id="epoch-1", on_delivery_failure=lambda e, _ev: failures.append(e)))
     recorded = trail.record(dict(STARTED))
     assert recorded.receipt is not None and recorded.receipt["recorderReceipt"]["jws"] == "receipt-1"
     assert recorder.submissions[0].ledger_id == "ledger_x" and recorder.submissions[0].expected_ledger_epoch_id == "epoch-1"
@@ -310,14 +377,62 @@ def test_required_delivery_returns_the_receipt_and_fails_without_one() -> None:
             return {**super().submit(submission), "eventDigest": "sha256:" + "0" * 64}
 
     with pytest.raises(AuditDeliveryError, match="does not bind"):
-        trail_over(create_audit_delivery(Lying())).record(dict(STARTED))
+        trail_over(create_audit_delivery(Lying(), delivery="required")).record(dict(STARTED))
+    # A required sink has no default warner: the raise is the report.
+    silent = FakeRecorder()
+    silent.down = True
+    with pytest.raises(AuditDeliveryError):
+        trail_over(create_audit_delivery(silent, delivery="required")).record(dict(STARTED))
+
+
+def test_best_effort_by_default_a_failed_delivery_warns_once_per_interval_and_the_record_goes_on(capsys: pytest.CaptureFixture) -> None:
+    down = FakeRecorder()
+    down.down = True
+    silent = trail_over(create_audit_delivery(down))
+    assert silent.record(dict(STARTED)).receipt is None
+    silent.record(dict(STARTED))
+    # The second failure falls inside the warning interval: one line, not two; on standard error, like console.warn.
+    captured = capsys.readouterr()
+    assert captured.err.splitlines() == ["HelixID: audit write failed: recorder unreachable"]
+    assert captured.out == ""
+
+
+def test_audit_failure_warner_holds_back_and_counts_and_names_the_cause() -> None:
+    lines: List[str] = []
+    now = {"ms": 0}
+    warner = audit_failure_warner(warn=lines.append, clock=lambda: now["ms"], label="https://api.example.com")
+    unreachable = AuditDeliveryError("The audit recorder could not be reached")
+    unreachable.__cause__ = ConnectionError("connect ECONNREFUSED")
+    warner(unreachable)
+    warner(RuntimeError("held back"))
+    warner("held back too")
+    now["ms"] = AUDIT_WARNING_INTERVAL_MS
+    warner("refused (401)")
+    assert lines == [
+        "HelixID: audit write failed (https://api.example.com): The audit recorder could not be reached: connect ECONNREFUSED",
+        "HelixID: audit write failed (https://api.example.com): refused (401) (2 more since the last warning)",
+    ]
+    assert AUDIT_WARNING_INTERVAL_MS == 30_000
+    contained = RuntimeError("outer says inner")
+    contained.__cause__ = RuntimeError("inner")
+    assert audit_failure_reason(contained) == "outer says inner"
+    empty = RuntimeError("outer")
+    empty.__cause__ = RuntimeError()
+    assert audit_failure_reason(empty) == "outer"
+    assert audit_failure_reason(RuntimeError("alone")) == "alone"
+    # With no clock given the wall clock is used: one line now, the next held back.
+    wall: List[str] = []
+    default_clock = audit_failure_warner(warn=wall.append)
+    default_clock("first")
+    default_clock("second")
+    assert wall == ["HelixID: audit write failed: first"]
 
 
 def test_best_effort_delivery_reports_a_failure_and_goes_on() -> None:
     recorder = FakeRecorder()
     recorder.down = True
     failures: List[BaseException] = []
-    trail = trail_over(create_audit_delivery(recorder, delivery="best-effort", accept_aap1=True, on_delivery_failure=lambda e, _ev: failures.append(e)))
+    trail = trail_over(create_audit_delivery(recorder, delivery="best-effort", on_delivery_failure=lambda e, _ev: failures.append(e)))
     assert trail.record(dict(STARTED)).receipt is None
     assert len(failures) == 1
     recorder.down = False
@@ -377,7 +492,7 @@ def test_buffered_delivery_blocks_only_the_failing_source_reports_ack_failures_a
 
 def test_flush_is_a_no_op_outside_buffered_mode_and_a_tee_returns_the_first_receipt() -> None:
     recorder = FakeRecorder()
-    sink = create_audit_delivery(recorder)
+    sink = create_audit_delivery(recorder, delivery="required")
     assert (sink.flush().delivered, sink.flush().failed) == (0, 0)
     sink.start()
     sink.stop()
@@ -391,7 +506,7 @@ def test_flush_is_a_no_op_outside_buffered_mode_and_a_tee_returns_the_first_rece
 
 
 def mcp_trail(recorder: FakeRecorder, on_error: Any = None) -> McpAuditTrail:
-    return create_mcp_audit_trail(create_audit_delivery(recorder), "did:web:orders.example", on_error=on_error)
+    return create_mcp_audit_trail(create_audit_delivery(recorder, delivery="required"), "did:web:orders.example", on_error=on_error)
 
 
 OK = {"content": [{"type": "text", "text": '{"orderId":"ORD-1"}'}], "_meta": {"other": 1}}
@@ -469,18 +584,60 @@ def test_async_run_audited_tool_runs_async_and_sync_handlers() -> None:
     asyncio.run(scenario())
 
 
-def test_create_helix_audit_delivery_defaults_to_required_and_refuses_misconfiguration(tmp_path: Path) -> None:
+def recorder_http(recorder: FakeRecorder) -> FakeHttp:
+    """The HelixID recorder over HTTP: a receipt, or 503 AUDIT_JOURNAL_FAILURE when the fake recorder refuses."""
+
+    def answer(wire: Dict[str, Any]) -> FakeResponse:
+        try:
+            return FakeResponse(201, {"entry": recorder.submit(AuditRecorderSubmission(producer_event=wire["producerEvent"], ledger_id=wire.get("ledgerId")))})
+        except AuditDeliveryError as error:
+            return FakeResponse(error.status or 503, {"error": {"code": error.code}})
+
+    return FakeHttp(answer)
+
+
+def test_by_default_best_effort_a_failed_audit_write_never_stops_or_marks_the_call() -> None:
     recorder = FakeRecorder()
-    http = FakeHttp(lambda wire: FakeResponse(201, {"entry": recorder.submit(AuditRecorderSubmission(producer_event=wire["producerEvent"]))}))
-    sink = create_helix_audit_delivery("https://api.example.com", "k", http=http, ledger_id=None)
+    recorder.down = True
+    audit = create_mcp_audit_trail(create_audit_delivery(recorder, delivery="best-effort", on_delivery_failure=lambda e, _ev: None), "did:web:orders.example")
+    errors: List[str] = []
+    ran: List[bool] = []
+    with audit.begin_tool_call("get_order") as call:
+        assert run_audited_tool(call, lambda: (ran.append(True), OK)[1], on_audit_error=lambda e, phase: errors.append(phase)) is OK
+    assert ran == [True]
+    assert errors == []
+
+
+def test_create_helix_audit_delivery_warns_and_goes_on_by_default(capsys: pytest.CaptureFixture) -> None:
+    recorder = FakeRecorder()
+    sink = create_helix_audit_delivery("https://api.example.com", "k", http=recorder_http(recorder))
+    assert sink.delivery == "best-effort"
+    audit = create_mcp_audit_trail(sink, "did:web:orders.example")
+    assert audit.tool("started", "unknown").receipt["recorderReceipt"]["jws"] == "receipt-1"
+    recorder.down = True
+    capsys.readouterr()
+    assert audit.tool("completed", "succeeded").receipt is None
+    # A write the recorder refused is one line on standard error, not an error.
+    assert capsys.readouterr().err.splitlines() == ["HelixID: audit write failed: The audit recorder refused the submission (503 AUDIT_JOURNAL_FAILURE)"]
+
+
+def test_create_helix_audit_delivery_submits_in_required_mode_when_asked_and_refuses_misconfiguration(tmp_path: Path) -> None:
+    recorder = FakeRecorder()
+    http = recorder_http(recorder)
+    sink = create_helix_audit_delivery("https://api.example.com", "k", delivery="required", http=http, timeout_seconds=1.0, ledger_id="ledger_x")
     assert sink.delivery == "required"
     assert trail_over(sink).record(dict(STARTED)).receipt is not None
+    assert http.calls[0]["json"]["ledgerId"] == "ledger_x" and http.calls[0]["timeout"] == 1.0
+    recorder.down = True
+    with pytest.raises(AuditDeliveryError, match="AUDIT_JOURNAL_FAILURE"):
+        trail_over(sink).record(dict(STARTED))
+    recorder.down = False
     with pytest.raises(AuditDeliveryConfigError, match="durable outbox"):
         create_helix_audit_delivery("https://api.example.com", "k", delivery="buffered")
     with pytest.raises(AuditDeliveryConfigError, match="ephemeral"):
         create_helix_audit_delivery("https://api.example.com", "k", delivery="buffered", outbox="memory")
-    with pytest.raises(AuditDeliveryConfigError, match="AAP-1"):
-        create_helix_audit_delivery("https://api.example.com", "k", delivery="best-effort")
+    assert create_helix_audit_delivery("https://api.example.com", "k", delivery="best-effort").profile == "AAP-1"
+    assert create_helix_audit_delivery("https://api.example.com", "k", delivery="required").profile == "AAP-2"
     buffered = create_helix_audit_delivery("https://api.example.com", "k", delivery="buffered", outbox_dir=str(tmp_path / "o"), http=http, flush_interval_seconds=0.01)
     try:
         trail_over(buffered, "buffered-source").record(dict(STARTED))

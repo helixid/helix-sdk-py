@@ -8,13 +8,16 @@ helix-sdk-js ``mcp-middleware/src/audit-delivery.ts``.
 
 ``create_helix_audit_delivery`` is the sink an ``McpAuditTrail`` reports
 through: submissions to the HelixID recorder (``POST /v1/audit/submissions``)
-under ``audit.delivery``: ``required`` by default, ``buffered`` with a durable
-outbox directory (an ephemeral outbox is refused at startup), ``best-effort``
-only with AAP-1 accepted explicitly.
+under ``audit.delivery``, which is ``best-effort`` by default (a failed write
+is a warning and the tool call runs), ``required`` (fail closed), or
+``buffered`` with a durable outbox directory (an ephemeral outbox is refused
+at startup). The gate builds its own (``gate_audit.py``); use this one for a
+trail of your own.
 
 ``run_audited_tool`` wraps one tool handler: the intent (``tool.call.started``)
-must be recorded before the handler runs, so a failed intent answers
-``audit_delivery_failed`` and the handler never runs; a terminal append that
+is recorded before the handler runs. In ``required`` mode a failed intent
+append answers ``audit_delivery_failed`` and the handler never runs; a
+terminal append (``tool.call.completed``) that
 fails after the handler ran returns the result marked degraded
 (``_meta["org.kya-os/audit"] = {"status": "degraded", "reason": ...}`` with
 ``isError``), the reference middleware's marker.
@@ -182,26 +185,29 @@ def audit_tool_handlers(
 def create_helix_audit_delivery(
     base_url: str,
     api_key: str,
-    delivery: str = "required",
+    delivery: Optional[str] = None,
     outbox_dir: Optional[str] = None,
     outbox: Any = None,
-    accept_aap1: bool = False,
     flush_interval_seconds: float = 1.0,
     ledger_id: Optional[str] = None,
     timeout_seconds: float = 5.0,
     http: Any = None,
     on_delivery_failure: Optional[Callable[[BaseException, Any], None]] = None,
 ) -> AuditDeliverySink:
-    """The delivery sink for a Helix-recorded MCP server. Misconfiguration
-    (buffered without a durable outbox, best-effort without accepting AAP-1)
-    raises here, at startup. ``outbox="memory"`` asks for the ephemeral outbox,
-    which buffered delivery refuses. A buffered sink starts flushing."""
+    """The delivery sink for a Helix-recorded MCP server. ``api_key`` is the
+    service's API key (hosted HelixID), or a self-hosted server's admin key,
+    sent as the bearer token. ``delivery`` is ``best-effort`` (default: warn
+    and run), ``required`` (fail closed) or ``buffered``. Misconfiguration
+    (buffered without a durable outbox) raises here, at startup.
+    ``outbox="memory"`` asks for the ephemeral outbox, which buffered delivery
+    refuses. A buffered sink starts flushing on its interval. In
+    ``best-effort`` mode a failed write is a warning on standard error unless
+    ``on_delivery_failure`` is given."""
     chosen = MemoryAuditOutbox() if outbox == "memory" else outbox if outbox is not None else DurableOutbox(outbox_dir) if outbox_dir else None
     sink = AuditDeliverySink(
         HttpAuditRecorderClient(base_url, api_key, timeout_seconds=timeout_seconds, http=http),
         delivery=delivery,
         outbox=chosen,
-        accept_aap1=accept_aap1,
         ledger_id=ledger_id,
         on_delivery_failure=on_delivery_failure,
     )

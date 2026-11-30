@@ -41,14 +41,17 @@ curl    "${H[@]}" -H 'authorization: Bearer demo-admin'  $MCP -d "$CALL"   # ref
 The variables are the JS sample's. `SERVICE_DID` turns on the KYA-OS door: each request proof is verified in-process
 against that DID, from public DID documents, status lists and the agent's Entity Card alone, so the server authorises
 with the Helix API unreachable (`KYAOS_TRUSTED_ISSUERS`, `KYAOS_TRUSTED_ROOTS`, `KYAOS_MAX_CHAIN_LENGTH`,
-`KYAOS_CARDS_FILE` and, in development, `KYAOS_ALLOW_LOOPBACK_HTTP=1` tune it). `HELIX_API_URL` + `HELIX_API_KEY`
-(with `SERVICE_DID`) only write the audit log, never on the request path: typed KYA-OS audit events, one
+`KYAOS_CARDS_FILE` and, in development, `KYAOS_ALLOW_LOOPBACK_HTTP=1` tune it). `HELIX_API_KEY` (this service's key, with
+`SERVICE_DID`) turns on audit, never on the request path: typed KYA-OS audit events, one
 `session.established` / `tool.call.*` bracket per call plus the gate's decisions (`proof.verified` at the proof's level,
 or `proof.rejected`), delivered to the recorder (`POST /v1/audit/submissions`, story A-2); tool names are withheld unless
-`AUDIT_INCLUDE_TOOL_NAMES=1`. A session that cannot be recorded fails the call with a 500; under the default
-`AUDIT_DELIVERY=required` a tool whose intent cannot be recorded does not run and answers `audit_delivery_failed`, and
-one whose completion cannot be recorded is marked degraded; `AUDIT_DELIVERY=buffered` takes `AUDIT_OUTBOX_DIR`, and
-`best-effort` needs `AUDIT_ACCEPT_AAP1=1`, as in the JS sample. `OAUTH_ISSUER` (alone, or with `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` for opaque tokens) for one
+`AUDIT_INCLUDE_TOOL_NAMES=1`. Audit goes to `https://api.helixid.dev`, and also to `HELIX_API_URL` when that is set to
+another address. For a local run set `DEFAULT_HELIX_API_URL` to your local server, so nothing is sent to the hosted API.
+At startup the server prints `HelixID: audit OK`, or the exact reason it is not. A failed audit write is a warning; the
+tool call still runs (`AUDIT_DELIVERY=best-effort`, the default). Under `AUDIT_DELIVERY=required` a session that cannot be
+recorded fails the call with a 500, a tool whose intent cannot be recorded does not run and answers
+`audit_delivery_failed`, and one whose completion cannot be recorded is marked degraded; `AUDIT_DELIVERY=buffered` takes
+`AUDIT_OUTBOX_DIR`, as in the JS sample. `OAUTH_ISSUER` (alone, or with `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` for opaque tokens) for one
 authorization server; `OAUTH_ISSUERS` for several, with the `entra`, `auth0`, `okta` and `keycloak` presets. See the
 docstring of [`__main__.py`](__main__.py) and the JS sample's README for the full table.
 
@@ -57,10 +60,10 @@ signed, wrong-purpose or out-of-range list reads as revoked. Lists and verdicts 
 `KYAOS_HIGH_PRIVILEGE_SCOPES` / `KYAOS_HIGH_PRIVILEGE_TTL`, `KYAOS_MAX_STALE_SECONDS`, `KYAOS_STATUS_LIST_ISSUERS`), in
 Redis with `KYAOS_REDIS_URL`, in the same keys as the JS sample, so JS and Python instances can share it.
 `KYAOS_REVOCATION_EVENTS_URL` and/or `KYAOS_REVOCATION_WEBHOOK_PATH`, with `KYAOS_SIGNAL_ISSUERS`, drop a cached verdict
-the moment Helix signals the revocation. A HelixID-hosted agent's card names its revocation entry on the Helix
-issuer's list, which counts only when bound to the Helix issuer (SPEC-ENTITY-CARD section 10.3; otherwise every such
-agent is refused with `status_list_mismatch`): bind its exact URL, e.g.
-`KYAOS_STATUS_LIST_ISSUERS='{"did:web:api.helixid.dev":["https://api.helixid.dev/v1/status-list/helix-status-list-1"]}'`.
+the moment Helix signals the revocation. The list behind an agent's card (its `revocation` entry, SPEC-ENTITY-CARD
+section 10.3) must be signed by the `controller` the agent's DID document names, else by the agent's own DID; a
+HelixID-hosted agent needs no configuration. `KYAOS_STATUS_LIST_ISSUERS` binds an issuer to the lists it keeps when you
+need to say so yourself, and decides first.
 `KYAOS_VERIFICATION_LOG=1` prints each verification and signal as one JSON line
 (a path appends them there). Unlike the JS sample, `KYAOS_REDIS_URL` backs only the status cache here: the Python
 middleware has no shared replay store yet (story L2-A).

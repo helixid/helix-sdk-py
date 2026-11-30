@@ -36,6 +36,7 @@ from helix_sdk import (
     IDENTITY_CREDENTIAL_TYPE,
     CapabilityAttestation,
     CredentialStore,
+    CredentialStoreData,
     PresentedChain,
     SignAttestationsOptions,
     StoredCredential,
@@ -491,7 +492,8 @@ class TestScopesAndCard:
 
 
 class TestCredentialStore:
-    identity = {"id": "urn:uuid:identity", "type": ["VerifiableCredential", "AgentIdentityCredential"], "issuer": HELIX.did, "credentialSubject": {"id": AGENT.did, "name": "agent", "responsibleParty": OWNER.did}}
+    # Not something the store holds any more: used to show it is refused.
+    identity = {"id": "urn:uuid:identity", "type": ["VerifiableCredential", "AgentIdentityCredential"], "issuer": HELIX.did, "credentialSubject": {"id": AGENT.did}}
 
     @staticmethod
     def hop(hop_id: str, invoker: str, parent: str, issuer: str = "did:key:z6MkParent", target: str = RESOURCE) -> Dict[str, Any]:
@@ -501,27 +503,35 @@ class TestCredentialStore:
     def attestation(att_id: str, capability: str) -> Dict[str, Any]:
         return {"id": att_id, "type": ["VerifiableCredential", "CapabilityAttestationCredential"], "issuer": OWNER.did, "credentialSubject": {"id": AGENT.did, "capability": capability}}
 
-    def test_holds_routes_and_round_trips(self) -> None:
+    def test_names_its_agent_routes_and_round_trips(self) -> None:
         store = CredentialStore()
-        assert store.identity is None and store.agent_did is None
-        store.add(self.identity).add(self.attestation("a1", "read:orders")).add(self.hop("urn:zcap:root", AGENT.did, RESOURCE))
+        assert store.agent_did is None
+        store.add(self.attestation("a1", "read:orders")).add(self.hop("urn:zcap:root", AGENT.did, RESOURCE))
+        # With no agent named, the store's agent is the subject of its attestations.
         assert store.agent_did == AGENT.did and len(store.attestations) == 1 and len(store.hops) == 1
-        with pytest.raises(ValueError, match="not an identity"):
+        assert not hasattr(store, "identity") and not hasattr(store, "set_identity")
+        # There is no identity credential to hold any more.
+        with pytest.raises(ValueError, match="neither a capability attestation nor a delegation link"):
+            store.add(self.identity)
+        with pytest.raises(ValueError, match="neither"):
             store.add({"type": ["VerifiableCredential", "HelixAgentCredential"]})
-        with pytest.raises(ValueError, match="AgentIdentityCredential"):
-            store.set_identity(self.attestation("a", "x"))
         with pytest.raises(ValueError, match="CapabilityAttestationCredential"):
             store.add_attestation(self.identity)
         with pytest.raises(ValueError, match="DelegationCredential"):
             store.add_hop(self.identity)
         assert CredentialStore.from_json(store.to_json()).to_dict() == store.to_dict()
+        assert store.to_dict()["agentDid"] == AGENT.did and set(store.to_dict()) == {"agentDid", "attestations", "hops"}
         assert CredentialStore.from_json(store.to_dict()).hops == store.hops
-        assert CredentialStore.from_onboarding({"identity": self.identity, "attestations": [self.attestation("a1", "read:orders")]}).attested_capabilities() == ["read:orders"]
-        assert CredentialStore.from_onboarding({"identity": self.identity}).attestations == []
-        assert CredentialStore({**self.identity, "credentialSubject": {"name": "no id"}}).agent_did is None
+        assert CredentialStore().to_dict() == {"agentDid": None, "attestations": [], "hops": []}
+        # What onboarding answers: the agent's DID and its base visas.
+        onboarded = CredentialStore.from_onboarding({"agentDid": AGENT.did, "attestations": [self.attestation("a1", "read:orders")]})
+        assert (onboarded.agent_did, onboarded.attested_capabilities()) == (AGENT.did, ["read:orders"])
+        assert CredentialStore.from_onboarding({"agentDid": AGENT.did}).attestations == []
+        assert CredentialStore(attestations=[{**self.attestation("a", "x"), "credentialSubject": {"capability": "x"}}]).agent_did is None
+        assert CredentialStore("did:key:z6MkOther", [self.attestation("a", "x")]).agent_did == "did:key:z6MkOther"
 
     def test_replace_and_remove(self) -> None:
-        store = CredentialStore(self.identity)
+        store = CredentialStore(AGENT.did)
         store.add_attestation(self.attestation("a1", "read:orders")).add_attestation(self.attestation("a2", "read:orders")).add_attestation(self.attestation("a3", "write:orders"))
         store.add_attestation({**self.attestation("a3", "write:orders"), "issuer": HELIX.did})
         assert len(store.attestations) == 3 and store.attestations[2]["issuer"] == HELIX.did
@@ -534,22 +544,22 @@ class TestCredentialStore:
         assert len(store.hops) == 1 and store.remove_hop("urn:zcap:root") and not store.remove_hop("urn:zcap:root")
 
     def test_present_chain(self) -> None:
-        store = CredentialStore(self.identity)
+        store = CredentialStore(AGENT.did)
         store.add_hop(self.hop("urn:zcap:root", "did:key:z6MkParent", RESOURCE, USER.did))
         store.add_hop(self.hop("urn:zcap:leaf", AGENT.did, "urn:zcap:root"))
         chain = store.present_chain()
-        assert chain["identity"]["id"] == "urn:uuid:identity" and [h["id"] for h in chain["hops"]] == ["urn:zcap:root", "urn:zcap:leaf"]
+        assert list(chain) == ["hops"] and [h["id"] for h in chain["hops"]] == ["urn:zcap:root", "urn:zcap:leaf"]
         assert len(store.present_chain(RESOURCE)["hops"]) == 2 and store.present_chain("did:web:other")["hops"] == []
         store.add_hop(self.hop("urn:zcap:orphan", AGENT.did, "urn:zcap:missing"))
         with pytest.raises(ValueError, match="does not hold"):
             store.present_chain()
-        loop = CredentialStore(self.identity)
+        loop = CredentialStore(AGENT.did)
         loop.add_hop(self.hop("urn:zcap:a", "did:key:z6MkB", "urn:zcap:b")).add_hop(self.hop("urn:zcap:b", AGENT.did, "urn:zcap:a"))
         with pytest.raises(ValueError, match="terminate"):
             loop.present_chain()
-        with pytest.raises(ValueError, match="no identity"):
+        with pytest.raises(ValueError, match="the store names no agent"):
             CredentialStore().present_chain()
-        controlled = CredentialStore(self.identity)
+        controlled = CredentialStore(AGENT.did)
         hop = self.hop("urn:zcap:c", AGENT.did, RESOURCE)
         hop["credentialSubject"] = {**hop["credentialSubject"], "controller": AGENT.did}
         del hop["credentialSubject"]["invoker"]
@@ -557,7 +567,7 @@ class TestCredentialStore:
         assert [h["id"] for h in controlled.present_chain()["hops"]] == ["urn:zcap:c"]
 
     def test_sign_attestations_owner_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        store = CredentialStore(self.identity)
+        store = CredentialStore(AGENT.did)
         calls: List[bytes] = []
         original = OWNER.signer.sign
 
@@ -580,6 +590,18 @@ class TestCredentialStore:
             CredentialStore().sign_attestations(["x"], OWNER.signer, valid_until="x", status_entries=[entry(1)])
         with pytest.raises(ValueError, match="one status entry"):
             store.sign_attestations(["a", "b"], OWNER.signer, valid_until="x", status_entries=[entry(1)])
+
+    def test_sign_attestations_writes_the_delegation_depth_limit(self) -> None:
+        store = CredentialStore(AGENT.did)
+        # The agent's delegation depth limit goes into each base visa when given, and must be 0 to 5.
+        [limited] = store.sign_attestations(["read:orders"], OWNER.signer, valid_until="2026-12-31T00:00:00Z", valid_from="2026-01-01T00:00:00Z", status_entries=[entry(1)], max_delegation_depth=2)
+        assert limited["credentialSubject"] == {"id": AGENT.did, "capability": "read:orders", "maxDelegationDepth": 2}
+        assert verify_capability_attestation(limited, resolve, subject_did=AGENT.did, now_ms=NOW).ok
+        [zero] = store.sign_attestations(["read:orders"], OWNER.signer, valid_until="2026-12-31T00:00:00Z", status_entries=[entry(1)], max_delegation_depth=0)
+        assert zero["credentialSubject"]["maxDelegationDepth"] == 0
+        for bad in (-1, 6, 1.5, True, "2"):
+            with pytest.raises(ValueError, match="max_delegation_depth must be"):
+                store.sign_attestations(["read:orders"], OWNER.signer, valid_until="x", status_entries=[entry(1)], max_delegation_depth=bad)  # type: ignore[arg-type]
 
 
 # ── 2. the cross-language fixture ──────────────────────────────────────────────
@@ -625,6 +647,8 @@ class TestHelixCoreFixture:
         store = CredentialStore()
         [signed] = store.sign_attestations([inp["capability"]], signer, subject_did=inp["subjectDid"], valid_until=inp["validUntil"], valid_from=inp["validFrom"], status_entries=[owner_signed["credential"]["credentialStatus"]], ids=[inp["id"]], created=inp["proofCreated"])
         assert signed == owner_signed["credential"]
+        # The store now knows its agent from that attestation, and holds no link for it.
+        assert store.agent_did == inp["subjectDid"] and store.present_chain() == {"hops": []}
         rebuilt = build_capability_attestation(signer, inp["subjectDid"], inp["capability"], inp["validUntil"], owner_signed["credential"]["credentialStatus"], id=inp["id"], valid_from=inp["validFrom"], proof_created=inp["proofCreated"])
         assert rebuilt == owner_signed["credential"]
         # The standalone signer (JS signAttestationDocument) yields the same bytes from the unsigned document.
@@ -718,9 +742,10 @@ class TestPublicSurface:
         assert {"id", "type", "issuer", "credentialSubject"} <= StoredCredential.__required_keys__
         assert {"@context", "validUntil", "proof"} <= StoredCredential.__optional_keys__
         assert {"validFrom", "credentialStatus"} <= CapabilityAttestation.__required_keys__
-        assert PresentedChain.__required_keys__ == {"identity", "hops"}
+        assert PresentedChain.__required_keys__ == {"hops"}
+        assert CredentialStoreData.__required_keys__ == {"agentDid", "attestations", "hops"}
         assert SignAttestationsOptions.__required_keys__ == {"valid_until", "status_entries"}
-        assert SignAttestationsOptions.__optional_keys__ == {"subject_did", "valid_from", "ids", "created"}
+        assert SignAttestationsOptions.__optional_keys__ == {"subject_did", "valid_from", "ids", "created", "max_delegation_depth"}
 
     def test_sign_attestations_accepts_a_built_options_mapping(self) -> None:
         options: SignAttestationsOptions = {
@@ -777,5 +802,5 @@ class TestSignAttestationDocument:
             sign_attestation_document(signed, OWNER.signer, "2026-01-01T00:00:00Z")
 
     def test_add_refuses_a_credential_whose_type_is_not_a_list(self) -> None:
-        with pytest.raises(ValueError, match="not an identity"):
+        with pytest.raises(ValueError, match="neither"):
             CredentialStore().add({"id": "urn:uuid:x", "type": "AgentIdentityCredential", "issuer": HELIX.did, "credentialSubject": {}})

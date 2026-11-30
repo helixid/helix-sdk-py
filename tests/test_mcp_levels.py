@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 import pytest
 
 from helix_sdk.agent_key import to_public_key_jwk
+from helix_sdk.audit import MemoryAuditSink
 from helix_sdk.keys import derive_public_key
 from helix_sdk.verifier import DELEGATION_CHAIN_META_KEY, REQUEST_PROOF_META_KEY, jwk_thumbprint, sign_request_proof
 from helix_mcp_middleware import (
@@ -37,7 +38,7 @@ from helix_mcp_middleware import (
     assert_level_policy,
     async_helixid_mcp_middleware,
     cnf_jkt_of,
-    create_helix_audit_sink,
+    create_mcp_audit_trail,
     create_local_verifier,
     derive_conformance_level,
     derived_level_of,
@@ -246,14 +247,8 @@ class TestAuditSink:
     def test_carries_the_c_c_fields_in_the_typed_events(self) -> None:
         """A-1's strict events hold no C-C member: L3-minus and the cnf diagnostic enter the
         verification code, and a level refusal is authorization.denied with its own reason."""
-        posted: List[Dict[str, Any]] = []
-
-        class Http:
-            def post(self, url: str, data: bytes, headers: Dict[str, str], timeout: float) -> Any:
-                posted.append(json.loads(data))
-                return SimpleNamespace(status_code=201)
-
-        sink = create_helix_audit_sink("http://api.test", "hak", service_did="did:web:svc", http=Http())
+        memory = MemoryAuditSink()
+        sink = create_mcp_audit_trail(memory, "did:web:svc").tool_audit_sink()
         sink({
             "event": "AUTHZ_DENIED", "result": "denied", "timestamp": "t", "authMethod": "kyaos", "agentDid": "did:key:z6Mk", "effectiveScopes": [],
             "level": "L3", "fresh": True, "proofAssurance": "L3-minus", "l3Minus": True, "cnfDiagnostics": ["cnf_present_but_token_unfused"],
@@ -261,6 +256,7 @@ class TestAuditSink:
         })
         sink({"event": "AUTHZ_GRANTED", "result": "allowed", "timestamp": "t", "authMethod": "kyaos", "agentDid": "did:key:z6Mk", "effectiveScopes": [], "level": "L3", "proofAssurance": "L3", "cnfDiagnostics": []})
         sink({"event": "AUTHZ_GRANTED", "result": "allowed", "timestamp": "t", "authMethod": "kyaos", "agentDid": "did:key:z6Mk", "effectiveScopes": [], "level": "L3", "proofAssurance": "L3-minus", "fresh": False})
+        posted = memory.events
         assert [b["eventType"] for b in posted] == [
             "proof.verified", "authorization.denied", "proof.verified", "authorization.approved", "proof.verified", "authorization.approved",
         ]

@@ -50,11 +50,16 @@ ZCAP_CONTEXT = "https://w3id.org/security/zcap/v1"
 KYA_OS_DELEGATION_CONTEXT = "https://kya-os.org/ns/delegation/v1"
 HELIX_CONTEXT = "https://helixid.io/contexts/v1"
 DELEGATION_HOP_CONTEXT = [VC_V2_CONTEXT, ZCAP_CONTEXT, KYA_OS_DELEGATION_CONTEXT]
+#: The same three contexts under the name helix-sdk-js gives them (``kyaos.DELEGATION_LINK_CONTEXT``).
+DELEGATION_LINK_CONTEXT = DELEGATION_HOP_CONTEXT
 
 IDENTITY_CREDENTIAL_TYPE = "AgentIdentityCredential"
 CAPABILITY_ATTESTATION_TYPE = "CapabilityAttestationCredential"
 DELEGATION_CREDENTIAL_TYPE = "DelegationCredential"
 IDENTITY_VERIFICATION_TYPE = "IdentityVerificationCredential"
+
+#: What issued a link: a user (the consent step) or an agent (a hand-off, or a link under another).
+LINK_ISSUER_TYPES = ("user", "agent")
 
 MAX_DELEGATION_DEPTH = 10
 DEFAULT_CLOCK_SKEW_MS = 120_000
@@ -342,7 +347,7 @@ CAPABILITY_ATTESTATION_SCHEMA: Dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://helixid.io/schemas/kya-os/capability-attestation/v1",
     "title": "KYA-OS Capability Attestation Credential",
-    "description": "KYA-OS story F-1 / C-B: one CapabilityAttestationCredential per capability (scope). credentialSubject.id is the agent DID (the card id), capability is the name a card's capabilities entry carries, validUntil bounds it, and a Bitstring status entry revokes it. Signed by the owner through the SDK or by the Helix issuer.",
+    "description": "KYA-OS story F-1 / C-B: one CapabilityAttestationCredential per capability (scope). credentialSubject.id is the agent DID (the card id), capability is the name a card's capabilities entry carries, validUntil bounds it, and a Bitstring status entry revokes it. Signed by the agent's account. maxDelegationDepth (optional) is the agent's delegation depth limit: how many links may sit below the agent in a chain; a service takes the smallest among the agent's base visas (Harish, 2026-11-30).",
     "type": "object",
     "required": ["@context", "id", "type", "issuer", "validFrom", "validUntil", "credentialSubject", "credentialStatus", "proof"],
     "properties": {
@@ -355,7 +360,11 @@ CAPABILITY_ATTESTATION_SCHEMA: Dict[str, Any] = {
         "credentialSubject": {
             "type": "object",
             "required": ["id", "capability"],
-            "properties": {"id": {"type": "string", "pattern": "^did:.+$"}, "capability": {"type": "string", "minLength": 1}},
+            "properties": {
+                "id": {"type": "string", "pattern": "^did:.+$"},
+                "capability": {"type": "string", "minLength": 1},
+                "maxDelegationDepth": {"enum": [0, 1, 2, 3, 4, 5]},
+            },
             "additionalProperties": False,
         },
         "credentialStatus": {"$ref": "#/$defs/BitstringStatusListEntry"},
@@ -369,7 +378,7 @@ DELEGATION_HOP_SCHEMA: Dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://helixid.io/schemas/kya-os/delegation-hop/v1",
     "title": "KYA-OS Delegation Credential (one hop), Helix profile",
-    "description": "KYA-OS SPEC.md section 6.10: a W3C VC 2.0 whose credentialSubject IS an attenuated ZCAP-LD capability, one credential per delegation hop, revoked through a Bitstring Status List entry and signed with a DataIntegrityProof eddsa-jcs-2022. This profile of schemas/card-delegation-credential.json (suite 1.10.0) closes the credentialSubject: a member it does not name is refused, the Core L3.5a rule against claim-contaminated subjects, and requires validUntil on every hop.",
+    "description": "KYA-OS SPEC.md section 6.10: a W3C VC 2.0 whose credentialSubject IS an attenuated ZCAP-LD capability, one credential per delegation hop, revoked through a Bitstring Status List entry and signed with a DataIntegrityProof eddsa-jcs-2022. This profile of schemas/card-delegation-credential.json (suite 1.10.0) closes the credentialSubject: a member it does not name is refused, the Core L3.5a rule against claim-contaminated subjects, and requires validUntil on every hop. Two members Helix adds to every link it issues are named: onBehalfOf (the DID that issued the first link of the chain: the user who consented, or the agent that started a hand-off) and issuerType (user or agent: what this link's issuer is).",
     "type": "object",
     "required": ["@context", "id", "type", "issuer", "validUntil", "credentialSubject", "credentialStatus", "proof"],
     "properties": {
@@ -406,6 +415,8 @@ DELEGATION_HOP_SCHEMA: Dict[str, Any] = {
                 "invocationTarget": {"type": "string", "minLength": 1},
                 "allowedAction": {"type": "array", "items": {"type": "string", "minLength": 1}},
                 "caveats": {"type": "array", "items": {"$ref": "#/$defs/Caveat"}},
+                "onBehalfOf": {"type": "string", "pattern": "^did:.+$"},
+                "issuerType": {"enum": list(LINK_ISSUER_TYPES)},
             },
             "additionalProperties": False,
         },
@@ -742,8 +753,19 @@ def build_delegation_hop(
     id: Optional[str] = None,
     valid_from: Optional[str] = None,
     proof_created: Optional[str] = None,
+    on_behalf_of: Optional[str] = None,
+    issuer_type: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """One hop in the SPEC.md section 6.10 shape. For a root hop pass ``parent_capability=invocation_target``."""
+    """One hop in the SPEC.md section 6.10 shape. For a root hop pass ``parent_capability=invocation_target``.
+
+    Every link says who the chain acts on behalf of: ``on_behalf_of`` is the DID
+    that issued the first link (for a first link, the signer itself) and
+    ``issuer_type`` is what the signer is, ``user`` or ``agent``. A service
+    checks both against the signatures and, for a first link issued by an
+    agent, that the agent is not revoked and holds every scope it hands on
+    (:func:`first_link_input` fills them for a hand-off). Raises for an input
+    the link schema would refuse.
+    """
     _require_did(invoker, "invoker")
     if not isinstance(parent_capability, str) or not parent_capability:
         raise ValueError("parent_capability is required")
@@ -753,6 +775,10 @@ def build_delegation_hop(
         raise ValueError("allowed_action must be a list of non-empty strings")
     if not isinstance(valid_until, str):
         raise ValueError("valid_until is required")
+    if on_behalf_of is not None:
+        _require_did(on_behalf_of, "on_behalf_of")
+    if issuer_type is not None and issuer_type not in LINK_ISSUER_TYPES:
+        raise ValueError("issuer_type must be user or agent")
     capability_id = id or f"urn:zcap:{uuid.uuid4()}"
     subject: Dict[str, Any] = {
         "id": capability_id,
@@ -763,6 +789,10 @@ def build_delegation_hop(
     }
     if caveats is not None:
         subject["caveats"] = [dict(c) for c in caveats]
+    if on_behalf_of is not None:
+        subject["onBehalfOf"] = on_behalf_of
+    if issuer_type is not None:
+        subject["issuerType"] = issuer_type
     credential: Dict[str, Any] = {
         "@context": list(DELEGATION_HOP_CONTEXT),
         "id": capability_id,
@@ -774,7 +804,21 @@ def build_delegation_hop(
     credential["validUntil"] = valid_until
     credential["credentialSubject"] = subject
     credential["credentialStatus"] = dict(status_entry)
-    return sign_data_integrity(credential, signer, proof_created)
+    signed = sign_data_integrity(credential, signer, proof_created)
+    violations = validate_credential("hop", signed)
+    if violations:
+        raise ValueError(f"build_delegation_hop: {describe_violations(violations)}")
+    return signed
+
+
+def first_link_input(input: Mapping[str, Any], agent_did: str) -> Dict[str, Any]:
+    """The arguments of a first link an agent signs to start a hand-off: its own
+    parent (a root), on behalf of the signing agent itself. ``input`` holds
+    :func:`build_delegation_hop`'s arguments by name, without
+    ``parent_capability``, ``on_behalf_of`` and ``issuer_type``; the answer is
+    passed on as ``build_delegation_hop(signer, **first_link_input(input, signer.did))``.
+    Mirrors helix-sdk-js ``firstLinkInput``."""
+    return {**input, "parent_capability": input["invocation_target"], "on_behalf_of": agent_did, "issuer_type": "agent"}
 
 
 def reissue_hop(
@@ -920,6 +964,34 @@ def invoker_of(hop: Mapping[str, Any]) -> Optional[str]:
     subject = hop.get("credentialSubject") or {}
     delegate = subject.get("invoker", subject.get("controller"))
     return delegate if isinstance(delegate, str) else None
+
+
+def link_origin_problems(chain: Sequence[Mapping[str, Any]], required: bool = False) -> List[str]:
+    """Every way a chain's links misstate who the chain acts on behalf of
+    (Harish, 2026-11-28); empty when they agree with the chain itself. Each
+    link Helix or the SDK issues carries ``onBehalfOf`` (the issuer of the first
+    link) and ``issuerType`` (``user`` for a consent, ``agent`` otherwise). Pure:
+    what the first link's issuer really is (an agent with a card, or a user
+    with none) is the verifier's to check. With ``required``, a link that
+    carries neither is a problem too; without it such a link is passed over.
+    Mirrors helix-sdk-js ``linkOriginProblems``."""
+    problems: List[str] = []
+    for index, hop in enumerate(chain):
+        subject = hop["credentialSubject"]
+        on_behalf_of, issuer_type = subject.get("onBehalfOf"), subject.get("issuerType")
+        if on_behalf_of is None and issuer_type is None:
+            if required:
+                problems.append(f"hop {index}: names neither onBehalfOf nor issuerType")
+            continue
+        if on_behalf_of is None or issuer_type is None:
+            problems.append(f"hop {index}: carries {'issuerType without onBehalfOf' if on_behalf_of is None else 'onBehalfOf without issuerType'}")
+            continue
+        first_issuer = chain[0]["issuer"]
+        if on_behalf_of != first_issuer:
+            problems.append(f"hop {index}: onBehalfOf {on_behalf_of} is not the first link's issuer {first_issuer}")
+        if index > 0 and issuer_type != "agent":
+            problems.append(f"hop {index}: a link under another is issued by an agent, not a {issuer_type}")
+    return problems
 
 
 def verify_delegation_hop(value: Any, resolve_did: DidResolver) -> Verdict:

@@ -248,3 +248,44 @@ def test_answers_a_denied_start_a_needs_authorization_and_signs_an_allowed_resul
     assert rpc(http, "tools/call", {"name": "lookup_order", "arguments": {}}, READER).status_code == 500
     assert [str(f) for f in faults] == ["nonce store down"]
     assert sink.event_types.count("tool.call.failed") == 1
+
+
+class DescribedKyaOs(FakeKyaOs):
+    """The stand-in, describing itself as a KYA-OS layer that signs its answers."""
+
+    def describe(self) -> Dict[str, Any]:
+        from helix_mcp_middleware.kyaos.describe import describe_kyaos
+
+        return describe_kyaos()
+
+
+class TestServesWellKnownMcp:
+    """The gate serves /.well-known/mcp whenever it knows its DID (helix-sdk-js's describe 'helixMcpGate serves /.well-known/mcp')."""
+
+    def test_names_this_servers_did_and_its_mcp_endpoint_with_no_proofs_unless_the_kyaos_layer_signs_answers(self) -> None:
+        http, gate, behind = client(service_did=SERVICE, audit=False, resource="https://orders.example/mcp")
+        assert gate.well_known is not None
+        assert (gate.well_known["serverDid"], gate.well_known["endpoints"], gate.well_known["capabilities"]["proofs"]) == (SERVICE, {"tools": "https://orders.example/mcp"}, False)
+        answer = http.get("/.well-known/mcp")
+        assert answer.status_code == 200 and answer.json() == gate.well_known
+        assert http.head("/.well-known/mcp").status_code == 200
+        # Other paths still go on to the app behind.
+        assert http.get("/elsewhere").json()["path"] == "/elsewhere"
+        signed = client(service_did=SERVICE, audit=False, kyaos=DescribedKyaOs())[1].well_known
+        assert signed["capabilities"]["proofs"] is True and signed["endpoints"]["handshake"] == f"{RESOURCE}#_kyaos_handshake"
+
+    def test_takes_the_did_from_the_verifiers_settings_and_serves_nothing_when_it_knows_none_or_is_told_not_to(self) -> None:
+        from helix_mcp_middleware import WellKnownMcpConfig
+
+        verifier = LocalVerifierOptions(service_did=SERVICE, nonce_store=MemoryNonceStore(), report_verification=lambda entry: None)
+        assert client(verifier=verifier, audit=False)[1].well_known["serverDid"] == SERVICE
+        http, anonymous, behind = client(audit=False)
+        assert anonymous.well_known is None
+        assert http.get("/.well-known/mcp").json()["path"] == "/.well-known/mcp"
+        assert client(service_did=SERVICE, well_known=False, audit=False)[1].well_known is None
+        assert client(service_did=SERVICE, well_known={"enabled": False}, audit=False)[1].well_known is None
+        described = client(service_did=SERVICE, well_known={"status_list_credential": "http://testserver/status/1"}, audit=False)[1]
+        assert described.well_known["statusListCredential"] == "http://testserver/status/1"
+        # The DID and the endpoint always come from the gate, whatever the config says.
+        configured = client(service_did=SERVICE, well_known=WellKnownMcpConfig(server_did="did:web:other.example", version="1.1"), audit=False)[1]
+        assert (configured.well_known["serverDid"], configured.well_known["version"]) == (SERVICE, "1.1")

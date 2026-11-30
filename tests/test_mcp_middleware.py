@@ -29,7 +29,6 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from helix_sdk.audit import (
     AUDIT_BINDING_MCP,
     AuditEventInvalidError,
-    AuditTrail,
     AuditTrailEntry,
     MemoryAuditSink,
     audit_event_digest,
@@ -51,8 +50,6 @@ from helix_mcp_middleware import (
     async_helixid_mcp_middleware,
     auth0,
     build_protected_resource_metadata,
-    create_helix_audit_reporter,
-    create_helix_audit_sink,
     create_mcp_audit_trail,
     create_needs_authorization,
     current_tool_call,
@@ -740,11 +737,6 @@ class TestHttp:
 # ── audit ────────────────────────────────────────────────────────────────────
 
 
-def posted(call: Dict[str, Any]) -> Any:
-    """The JSON body of a recorded POST (the reporter sends the canonical event text)."""
-    return json.loads(call["data"].decode("utf-8"))
-
-
 class TestAudit:
     def test_events_for_kyaos_callers(self) -> None:
         events: List[Dict[str, Any]] = []
@@ -778,7 +770,7 @@ class TestAudit:
         assert mw({"name": "t", "_meta": PROOF_META})
         assert len(events) == 2 and len(errors) == 2 and str(errors[0]) == "sink down"
 
-    # -- create_helix_audit_reporter (JS: createHelixAuditReporter) -------------
+    # -- the typed events of a decision ------------------------------------------
 
     def test_a_refused_request_proof_is_proof_rejected_by_its_first_reason(self) -> None:
         memory = MemoryAuditSink()
@@ -809,43 +801,14 @@ class TestAudit:
         assert denied["outcome"] == "denied" and denied["reason"] == {"code": "needs_authorization"}
         assert denied["authorization"]["decision"] == "denied" and denied["authorization"]["scopeId"] == "orders:admin"
 
-    def test_reporter_posts_the_canonical_event_text_with_the_bearer_key(self) -> None:
-        http = FakeHttp({"http://api.test/v1/audit-log/events": {}})
-        reporter = create_helix_audit_reporter("http://api.test/", "hak", timeout_seconds=2.5, http=http)
-        trail = AuditTrail(sink=reporter, source_id="s", producer=pairwise_did("did:web:svc"), tenant_ref=pairwise_did("did:web:svc"))
-        entry = trail.record({"eventType": "session.established", "action": {"category": "session"}, "outcome": "succeeded", "details": {"family": "session", "phase": "established"}})
-        assert http.calls == [{
-            "method": "POST",
-            "url": "http://api.test/v1/audit-log/events",
-            "data": entry.canonical.encode("utf-8"),
-            "headers": {"content-type": "application/json", "authorization": "Bearer hak"},
-            "timeout": 2.5,
-        }]
-        assert posted(http.calls[0]) == entry.event
+    # -- the trail's tool_audit_sink (JS: a trail's toolAuditSink) --------------
 
-    def test_reporter_raises_on_a_non_2xx_answer(self) -> None:
-        entry = AuditTrailEntry(event={"eventType": "x"}, canonical="{}", event_digest="sha256:" + "0" * 64)
-        with pytest.raises(RuntimeError, match="responded 500"):
-            create_helix_audit_reporter("http://api.test", "hak", http=FakeHttp({"http://api.test/v1/audit-log/events": Response({}, 500)})).append(entry)
-
-    def test_reporter_uses_requests_and_a_5_s_timeout_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import requests
-
-        calls: List[Dict[str, Any]] = []
-        monkeypatch.setattr(requests, "post", lambda url, **kw: calls.append({"url": url, **kw}) or Response({}, 201))
-        create_helix_audit_reporter("http://api.test", "hak").append(AuditTrailEntry(event={"eventType": "x"}, canonical='{"eventType":"x"}', event_digest="sha256:" + "0" * 64))
-        assert calls[0]["url"] == "http://api.test/v1/audit-log/events" and calls[0]["data"] == b'{"eventType":"x"}' and calls[0]["timeout"] == 5.0
-
-    # -- create_helix_audit_sink (JS: createHelixAuditSink) ---------------------
-
-    def test_helix_audit_sink_posts_typed_events(self) -> None:
-        http = FakeHttp({"http://api.test/v1/audit-log/events": {}})
-        sink = create_helix_audit_sink("http://api.test/", "hak_1", service_did="did:web:svc", http=http)
+    def test_the_trails_sink_turns_a_decision_into_typed_events_for_this_service(self) -> None:
+        memory = MemoryAuditSink()
+        sink = create_mcp_audit_trail(memory, "did:web:svc").tool_audit_sink()
         sink({"event": "AUTHZ_DENIED", "result": "denied", "timestamp": "t", "authMethod": "oauth", "effectiveScopes": ["read"], "oauthSubject": "u-9", "toolName": "refund", "requiredScope": "admin", "reason": "insufficient scope"})
-        assert len(http.calls) == 1
-        call = http.calls[0]
-        assert call["headers"]["authorization"] == "Bearer hak_1" and call["timeout"] == 5.0
-        event = posted(call)
+        assert len(memory.events) == 1
+        event = memory.events[0]
         assert validate_audit_event(event) == (True, event)
         assert event["eventType"] == "authorization.denied" and event["outcome"] == "denied"
         assert event["binding"] == AUDIT_BINDING_MCP
@@ -856,29 +819,33 @@ class TestAudit:
         assert event["authorization"] == {"source": "policy", "decision": "denied", "scopeId": "admin"}
         assert event["details"] == {"family": "authorization", "phase": "denied"}
         assert "name" not in event["action"]  # tool names are withheld by default
-        assert "u-9" not in json.dumps(event)
+        # The subject never enters an event.
+        assert "u-9" not in memory.entries[0].canonical
 
-        # A HelixID VP caller: proof.verified then authorization.approved, chained by the trail.
+        # A KYA-OS caller: proof.verified then authorization.approved, chained by the trail.
         sink({"event": "AUTHZ_GRANTED", "result": "allowed", "timestamp": "t", "authMethod": "kyaos", "effectiveScopes": ["read"], "agentDid": "did:key:agent", "toolName": "q"})
-        events = [posted(c) for c in http.calls]
+        events = memory.events
         assert [e["eventType"] for e in events] == ["authorization.denied", "proof.verified", "authorization.approved"]
         assert [e["source"]["sourceSequence"] for e in events] == ["1", "2", "3"]
         assert events[2]["source"]["previousSourceEventDigest"] == audit_event_digest(events[1])
         assert events[1]["actor"] == {"kind": "pairwise_did", "did": "did:key:agent"}
         assert events[1]["details"] == {"family": "proof", "phase": "verified", "verificationCode": "KYAOS_PROOF"}
 
-    def test_helix_audit_sink_passes_source_id_and_include_tool_names_through(self) -> None:
-        http = FakeHttp({"http://api.test/v1/audit-log/events": {}})
-        sink = create_helix_audit_sink("http://api.test", "k", service_did="did:web:svc", http=http, source_id="srv-1", include_tool_names=True)
+    def test_the_trails_sink_passes_source_id_and_include_tool_names_through(self) -> None:
+        memory = MemoryAuditSink()
+        sink = create_mcp_audit_trail(memory, "did:web:svc", source_id="srv-1", include_tool_names=True).tool_audit_sink()
         sink({"event": "AUTHZ_GRANTED", "result": "allowed", "timestamp": "t", "authMethod": "oauth", "oauthSubject": "s", "effectiveScopes": [], "toolName": "refund"})
-        event = posted(http.calls[0])
+        event = memory.events[0]
         assert event["action"] == {"category": "authorization", "name": "refund"} and event["source"]["sourceId"] == "srv-1"
 
-    def test_helix_audit_sink_lets_a_failed_post_propagate_and_needs_the_server_did(self) -> None:
-        with pytest.raises(ValueError, match="service_did"):
-            create_helix_audit_sink("http://api.test", "k", http=FakeHttp())
-        with pytest.raises(RuntimeError, match="responded 404"):
-            create_helix_audit_sink("http://api.test", "k", service_did="did:web:d", http=FakeHttp())({"event": "AUTHZ_GRANTED", "result": "allowed", "timestamp": "t", "authMethod": "oauth", "oauthSubject": "s", "effectiveScopes": []})
+    def test_the_trails_sink_lets_a_failed_write_propagate(self) -> None:
+        # The gate turns it into a warning (or hands it to on_audit_error).
+        class Refusing:
+            def append(self, entry: Any) -> None:
+                raise RuntimeError("responded 401")
+
+        with pytest.raises(RuntimeError, match="responded 401"):
+            create_mcp_audit_trail(Refusing(), "did:web:d").tool_audit_sink()({"event": "AUTHZ_GRANTED", "result": "allowed", "timestamp": "t", "authMethod": "oauth", "oauthSubject": "s", "effectiveScopes": []})
 
     # -- create_mcp_audit_trail (JS: createMcpAuditTrail) ------------------------
 

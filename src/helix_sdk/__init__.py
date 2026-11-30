@@ -16,10 +16,12 @@ status checks are API calls made through HelixClient. The Helix VP is gone
 (kyaos.with_request_proof), and a service verifies it in-process
 (helix_sdk.verifier.verify, or helix_mcp_middleware).
 
-Agent self-custody has been retired: onboarding (HelixClient.onboard_agent())
-is server-side keygen now, no local keypair, no wallet file. AgentWallet and
-its encrypted-file load()/save() remain for other actors' key storage (e.g.
-an issuer's own key material), not for agent onboarding.
+An agent signs with a key Helix holds (HelixCustodialSigner, the default) or
+with one it holds itself (EnvSigner, after `helix init`; the Python command
+has the same name). HelixClient.onboard_agent() is the legacy enrolment
+route, with server-side keygen. AgentWallet and its encrypted-file load()/save() remain
+for other actors' key storage (e.g. an issuer's own key material), not for
+agent onboarding.
 """
 
 from __future__ import annotations
@@ -319,9 +321,18 @@ __all__ = [
     "server_card_meta",
     "validate_entity_card",
     "kyaos",
+    # The signing transport for the official MCP client (helix_sdk.transport).
+    "TRANSPORT_ERROR_CODE",
+    "HelixTransport",
+    "TransportError",
+    "authorization_required_result",
+    "helix_transport",
 ]
 
 # KYA-OS (story L2-A): canonical JSON hashing, EdDSA JWS and the Signer, the
 # session handshake and the client side of the detached response proof, as
 # one namespace like helix-sdk-js's `kyaos` export.
 from . import kyaos  # noqa: E402
+
+# The signing transport for the official MCP client, like helix-sdk-js's top-level `helixTransport`.
+from .transport import TRANSPORT_ERROR_CODE, HelixTransport, TransportError, authorization_required_result, helix_transport  # noqa: E402

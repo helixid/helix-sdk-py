@@ -23,7 +23,7 @@ from helix_mcp_middleware.resume_token_store import ResumeTokenRecord  # noqa: E
 from helix_sdk.crypto.jws import EnvSigner  # noqa: E402
 from helix_sdk.keys import generate_key_pair  # noqa: E402
 from mcp_order_management import __main__ as sample  # noqa: E402
-from mcp_order_management.consent_env import ConsentSettings, consent_from_settings, describe_consent, read_consent_settings  # noqa: E402
+from mcp_order_management.consent_env import ConsentSettings, consent_from_settings, describe_consent, read_consent_settings, require_consent_for  # noqa: E402
 
 SERVICE = "did:web:shop.example:services:aa"
 AGENT = "did:web:helix.example:agents:bb"
@@ -41,16 +41,15 @@ def test_reads_every_setting() -> None:
         {
             "KYAOS_HELIX_CONSENT_URL": "http://127.0.0.1:3000",
             "KYAOS_CONSENT_WINDOW_SECONDS": "600",
-            "KYAOS_CONSENT_HOP_LIFETIME_SECONDS": "60",
             "KYAOS_CONSENT_USER": " user-1 ",
             "KYAOS_CONSENT_SERVICE_NAME": "Orders",
         }
-    ) == ConsentSettings(helix_url="http://127.0.0.1:3000", window_seconds=600, hop_lifetime_seconds=60, demo_user="user-1", service_name="Orders")
+    ) == ConsentSettings(helix_url="http://127.0.0.1:3000", window_seconds=600, demo_user="user-1", service_name="Orders")
     for env in (
         {"KYAOS_HELIX_CONSENT_URL": "not a url"},
         {"KYAOS_HELIX_CONSENT_URL": "ftp://helix.example"},
         {"KYAOS_HELIX_CONSENT_URL": "https://helix.example", "KYAOS_CONSENT_WINDOW_SECONDS": "0"},
-        {"KYAOS_HELIX_CONSENT_URL": "https://helix.example", "KYAOS_CONSENT_HOP_LIFETIME_SECONDS": "1.5"},
+        {"KYAOS_HELIX_CONSENT_URL": "https://helix.example", "KYAOS_CONSENT_WINDOW_SECONDS": "1.5"},
     ):
         with pytest.raises(ValueError):
             read_consent_settings(env)
@@ -58,7 +57,7 @@ def test_reads_every_setting() -> None:
 
 def test_describes_itself() -> None:
     assert "off" in describe_consent(None)
-    assert describe_consent(ConsentSettings(helix_url="https://h", window_seconds=60, hop_lifetime_seconds=10, demo_user="u")) == "Helix https://h, window 60 s, hops 10 s, demo user u"
+    assert describe_consent(ConsentSettings(helix_url="https://h", window_seconds=60, demo_user="u")) == "Helix https://h, window 60 s, demo user u"
     assert describe_consent(ConsentSettings(helix_url="https://h", window_seconds=60)) == "Helix https://h, window 60 s"
 
 
@@ -80,7 +79,7 @@ def test_consent_from_settings_asks_for_the_caller_and_verifies_retries() -> Non
     signer = EnvSigner(did=SERVICE, env_var="K", env={"K": generate_key_pair().private_key})
     helix = Helix()
     verifier: List[Any] = [None]
-    url_of, authorize = consent_from_settings(ConsentSettings(helix_url="https://helix.example", window_seconds=60, hop_lifetime_seconds=10, demo_user="demo", service_name="Orders"), SERVICE, signer, lambda: verifier[0], http=helix)
+    url_of, authorize = consent_from_settings(ConsentSettings(helix_url="https://helix.example", window_seconds=60, demo_user="demo", service_name="Orders"), SERVICE, signer, lambda: verifier[0], http=helix)
     context = ChallengeContext(agent_did=AGENT, tool="list_orders", scopes=["orders:read"])
     assert url_of(context, ChallengeInput(agent_did=AGENT, tool="list_orders", scopes=["orders:read"])) == "https://helix.example/consent/x"
     url_of(context, ChallengeInput(agent_did=AGENT, tool="list_orders", scopes=["orders:read"], oauth_subject="alice"))
@@ -106,3 +105,13 @@ def test_the_sample_builds_the_layer_from_the_environment() -> None:
         sample.needs_authorization_from_env({"KYAOS_CONSENT_USER": "u"}, SERVICE, False, None)
     with pytest.raises(SystemExit):
         sample.needs_authorization_from_env({"KYAOS_RESUME_TTL_SECONDS": "5"}, SERVICE, False, None)
+
+
+def test_with_consent_on_every_tool_needs_the_users_consent() -> None:
+    assert require_consent_for(None, ["lookup_order", "cancel_order"]) == {
+        "lookup_order": {"require_delegation": True},
+        "cancel_order": {"require_delegation": True},
+    }
+    assert require_consent_for({"lookup_order": {"minimum_level": "L2"}}, ["lookup_order"]) == {
+        "lookup_order": {"minimum_level": "L2", "require_delegation": True}
+    }

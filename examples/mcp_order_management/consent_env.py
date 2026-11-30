@@ -1,10 +1,10 @@
 # Copyright 2026 DgVerse LLP
 # Licensed under the Apache License, Version 2.0
 """Story L3-H from the environment (parity with the JS sample's consent-env.ts): ``KYAOS_HELIX_CONSENT_URL``
-(Helix's API base) turns the challenge's consent page into Helix's, where the user's own did:key signs the root
-hop; ``KYAOS_CONSENT_WINDOW_SECONDS`` (default one day), ``KYAOS_CONSENT_HOP_LIFETIME_SECONDS`` (each hop's
-life, renewed by the agent without a click), ``KYAOS_CONSENT_USER`` (the service user when the caller carries no
-OAuth subject: a one-user demo) and ``KYAOS_CONSENT_SERVICE_NAME`` (the page's branding)."""
+(Helix's API base) turns the challenge's consent page into Helix's, where the user's own did:key signs the
+grant; ``KYAOS_CONSENT_WINDOW_SECONDS`` (the longest the user may allow, default one day; the user chooses this
+or less on the page), ``KYAOS_CONSENT_USER`` (the service user when the caller carries no OAuth subject: a
+one-user demo) and ``KYAOS_CONSENT_SERVICE_NAME`` (the page's branding)."""
 
 from __future__ import annotations
 
@@ -15,14 +15,13 @@ from urllib.parse import urlsplit
 from helix_mcp_middleware import ChallengeInput, RetryAuthorization, RetryAuthorizer, RetryAuthorizerInput, consent_retry_authorizer, create_helix_consent
 from helix_sdk.crypto.jws import Signer
 
-CONSENT_VARIABLES = ("KYAOS_HELIX_CONSENT_URL", "KYAOS_CONSENT_WINDOW_SECONDS", "KYAOS_CONSENT_HOP_LIFETIME_SECONDS", "KYAOS_CONSENT_USER", "KYAOS_CONSENT_SERVICE_NAME")
+CONSENT_VARIABLES = ("KYAOS_HELIX_CONSENT_URL", "KYAOS_CONSENT_WINDOW_SECONDS", "KYAOS_CONSENT_USER", "KYAOS_CONSENT_SERVICE_NAME")
 
 
 @dataclass(frozen=True)
 class ConsentSettings:
     helix_url: str
     window_seconds: int = 86_400
-    hop_lifetime_seconds: Optional[int] = None
     demo_user: Optional[str] = None
     service_name: Optional[str] = None
 
@@ -55,7 +54,6 @@ def read_consent_settings(env: Mapping[str, str]) -> Optional[ConsentSettings]:
     return ConsentSettings(
         helix_url=helix_url.rstrip("/"),
         window_seconds=window if window is not None else 86_400,
-        hop_lifetime_seconds=_seconds(env, "KYAOS_CONSENT_HOP_LIFETIME_SECONDS"),
         demo_user=(env.get("KYAOS_CONSENT_USER") or "").strip() or None,
         service_name=(env.get("KYAOS_CONSENT_SERVICE_NAME") or "").strip() or None,
     )
@@ -70,7 +68,6 @@ def consent_from_settings(
         service_did,
         signer,
         settings.window_seconds,
-        hop_lifetime_seconds=settings.hop_lifetime_seconds,
         display={"serviceName": settings.service_name} if settings.service_name else None,
         service_user_of=lambda details: details.oauth_subject or settings.demo_user,
         http=http,
@@ -88,9 +85,18 @@ def consent_from_settings(
 def describe_consent(settings: Optional[ConsentSettings]) -> str:
     if settings is None:
         return "off (set KYAOS_HELIX_CONSENT_URL)"
-    hops = "" if settings.hop_lifetime_seconds is None else f", hops {settings.hop_lifetime_seconds} s"
     user = "" if settings.demo_user is None else f", demo user {settings.demo_user}"
-    return f"Helix {settings.helix_url}, window {settings.window_seconds} s{hops}{user}"
+    return f"Helix {settings.helix_url}, window {settings.window_seconds} s{user}"
 
 
-__all__ = ["CONSENT_VARIABLES", "ConsentSettings", "consent_from_settings", "describe_consent", "read_consent_settings", "ChallengeInput"]
+def require_consent_for(tools: Optional[Mapping[str, Any]], tool_names: Any) -> dict:
+    """With Helix consent on, every tool needs the user's consent: the agent's own base visas do not cover it,
+    only a grant from a consent (or a chain it starts) does. Without this, an agent holding the scope calls on
+    its own authority and the consent page is never shown. Other per-tool settings stay."""
+    result = {name: dict(setting) for name, setting in (tools or {}).items()}
+    for tool in tool_names:
+        result[tool] = {**result.get(tool, {}), "require_delegation": True}
+    return result
+
+
+__all__ = ["CONSENT_VARIABLES", "ConsentSettings", "consent_from_settings", "describe_consent", "read_consent_settings", "require_consent_for", "ChallengeInput"]

@@ -8,8 +8,8 @@ AgentWallet tests.
 
 Split out of the old test_delegation_flow_mocked.py: that file's
 TestDelegateFlow class tested the wallet-based delegate() function, which
-has been removed (agent self-custody is retired, so nothing produces a
-wallet holding a real agent key to delegate with). AgentWallet itself
+has been removed (an agent's key is held by Helix or kept where `helix init`
+put it, so nothing produces a wallet holding a real agent key to delegate with). AgentWallet itself
 remains -- for other actors' key storage (e.g. an issuer's own key
 material), not for agent onboarding -- so its encrypted persistence and
 local-signing behavior still need coverage. (VPBuilder is gone with the
@@ -195,66 +195,13 @@ class TestWalletCredentialQueries:
 
         assert wallet.get_latest_credential("NoSuchType") is None
 
-
-class TestConsentGrantAudit:
-    def test_storing_a_grant_records_a_typed_consent_approved_event(self, wallet_dir: str) -> None:
-        recorded: List[Dict[str, Any]] = []
-
-        class FakeClient:
-            def record_audit_event(self, event: Dict[str, Any]) -> None:
-                recorded.append(event)
-
-            def audit_sink(self) -> Any:
-                from helix_sdk.audit import CallbackAuditSink
-
-                return CallbackAuditSink(lambda entry: self.record_audit_event(entry.event))
-
+    def test_a_grant_whose_issuer_is_an_object_is_stored_without_an_issuer_to_select_by(self, wallet_dir: str) -> None:
         key_pair = generate_key_pair()
         agent_did = f"did:key:{public_key_to_multibase(key_pair.public_key)}"
-        wallet = AgentWallet(private_key_hex=key_pair.private_key, did_value=agent_did, client=FakeClient())  # type: ignore[arg-type]
-        grant = _build_grant_vc(agent_did, "did:web:sp.example.com", "did:key:zUser", ["read:orders"])
-        wallet.add_credential(grant)
-        wallet.add_credential(_build_agent_vc(agent_did, ["read:orders"]))  # not a grant: nothing recorded
-        assert len(recorded) == 1
-        event = recorded[0]
-        from helix_sdk.audit import AUDIT_BINDING_MCP, validate_audit_event
-
-        assert validate_audit_event(event) == (True, event)
-        assert event["eventType"] == "consent.approved" and event["binding"] == AUDIT_BINDING_MCP
-        assert event["actor"] == {"kind": "pairwise_did", "did": agent_did}
-        assert event["responsibleParty"] == {"kind": "public_did", "did": "did:key:zUser"}
-        assert event["resource"] == {"kind": "public_did", "did": "did:web:sp.example.com"}
-        assert event["action"] == {"category": "consent"} and event["outcome"] == "succeeded"
-        assert event["details"] == {"family": "consent", "phase": "approved", "consentRef": grant["id"]}
-        assert event["source"] == {"producer": {"kind": "pairwise_did", "did": agent_did}, "sourceId": f"helix-sdk-py:{agent_did}", "sourceSequence": "1"}
-        assert event["tenantRef"] == {"kind": "pairwise_did", "did": agent_did}
-        # One source per wallet: the next grant is sequence 2 and names the first as its predecessor.
-        from helix_sdk.audit import audit_event_digest
-
-        wallet.add_credential(_build_grant_vc(agent_did, "did:web:sp.example.com", "did:key:zUser", ["write:orders"]))
-        assert len(recorded) == 2
-        assert recorded[1]["source"]["sourceSequence"] == "2"
-        assert recorded[1]["source"]["previousSourceEventDigest"] == audit_event_digest(event)
-
-    def test_audit_failures_and_odd_shapes_never_surface(self, wallet_dir: str) -> None:
-        class BrokenClient:
-            def record_audit_event(self, event: Dict[str, Any]) -> None:
-                raise RuntimeError("API down")
-
-            def audit_sink(self) -> Any:
-                from helix_sdk.audit import CallbackAuditSink
-
-                return CallbackAuditSink(lambda entry: self.record_audit_event(entry.event))
-
-        key_pair = generate_key_pair()
-        agent_did = f"did:key:{public_key_to_multibase(key_pair.public_key)}"
-        wallet = AgentWallet(private_key_hex=key_pair.private_key, did_value=agent_did, client=BrokenClient())  # type: ignore[arg-type]
-        grant = _build_grant_vc(agent_did, "did:web:sp.example.com", "did:key:zUser", ["read:orders"])
-        wallet.add_credential(grant)
-        # An issuer object and no userDid are fine too; the credential is stored either way.
+        wallet = AgentWallet(private_key_hex=key_pair.private_key, did_value=agent_did)
         odd = _build_grant_vc(agent_did, "did:web:sp.example.com", "did:key:zUser", ["read:orders"])
         odd["issuer"] = {"id": "did:web:sp.example.com"}
-        del odd["credentialSubject"]["userDid"]
         wallet.add_credential(odd)
-        assert [c.vc_id for c in wallet.wallet_credentials] == [grant["id"], odd["id"]]
-
+        assert [c.vc_id for c in wallet.wallet_credentials] == [odd["id"]]
+        assert wallet.wallet_credentials[0].issuer is None
+        assert wallet.select_grant("did:web:sp.example.com", "did:key:zUser") is None

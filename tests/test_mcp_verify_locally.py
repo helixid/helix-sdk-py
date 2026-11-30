@@ -17,6 +17,7 @@ from typing import Any, Dict, List
 
 import pytest
 
+from helix_sdk import kyaos
 from helix_sdk.crypto.jws import EnvSigner
 from helix_sdk.keys import derive_public_key, public_key_to_multibase
 from helix_sdk.verifier import StatusListError, sign_request_proof
@@ -39,6 +40,7 @@ from helix_mcp_middleware.resolution_fetch import TransportResponse
 from mcp_revocation_helpers import ListIssuer, bitstring_list, well_known_did_url
 from mcp_proof_helpers import (
     NOW_MS,
+    card_for,
     fixture_signer,
     fixture_verifier_options,
     have_verifier_fixtures,
@@ -188,9 +190,12 @@ def test_says_once_that_verifications_are_unrecorded_without_a_report_hook(capsy
     verifier = create_local_verifier(service_did=SERVICE, resolve_did=lambda did: PLAIN_DOCUMENT, clock=lambda: NOW_MS, log=logged.append)
     verifier.verify_call({"name": "t", "_meta": proof_meta(SIGNER, SERVICE, "t")})
     verifier.verify_call({"name": "t", "_meta": proof_meta(SIGNER, SERVICE, "t")})
-    assert len(logged) == 1 and "unrecorded" in logged[0]
+    assert logged == ["[kya-os] local verifications are unrecorded: no report_verification hook is set"]
     unrecorded_reporter()({"ok": True})
     assert "unrecorded" in capsys.readouterr().err
+    said: List[str] = []
+    unrecorded_reporter(said.append, "audit: false")({"ok": True})
+    assert said == ["[kya-os] local verifications are unrecorded: audit: false"]
 
 
 def test_reports_every_verification_and_survives_a_hook_that_raises_or_is_async() -> None:
@@ -375,6 +380,55 @@ def test_authorises_a_tool_from_attestations_leaf_actions_and_tool_scopes_at_l3(
 
 
 @needs_fixtures
+def test_by_default_refuses_a_chain_whose_links_do_not_say_who_they_act_for_and_passes_one_that_does() -> None:
+    env = load_environment()
+
+    def did(name: str) -> str:
+        return env["keys"][name]["did"]  # type: ignore[no-any-return]
+
+    service, signer, chain = did("service"), fixture_signer(env, "agent"), valid_chain()
+    # The agent that signs the second link shows its delegation depth limit in its base visas.
+    cards = {did("agent"): env["cards"]["attested"], did("parent"): card_for(env, did("parent"), ["read:orders"], None, 1)}
+    fixture_root, fixture_leaf = chain
+
+    def call(carried: Any) -> Dict[str, Any]:
+        return {"name": "lookup_order", "input": {"orderId": "ORD-1001"}, "_meta": proof_meta(signer, service, "lookup_order", {"orderId": "ORD-1001"}, carried)}
+
+    # Left unset, the rule is the gate's own default (the fixture helper turns it off for the shared chains).
+    assert LocalVerifierOptions().require_link_origin is True
+    strict = gate(verifier=create_local_verifier(fixture_verifier_options(service, env=env, cards=cards, require_link_origin=None)), tool_scopes={"lookup_order": ["read:orders"]})
+    bare = refusal(lambda: strict(call(chain)))
+    assert (bare.code, list(bare.reasons)) == ("PROOF_INVALID", ["link_origin_mismatch", "link_origin_mismatch"])
+
+    common: Dict[str, Any] = {"invocation_target": service, "valid_until": "2026-12-01T00:00:00Z", "proof_created": "2026-05-01T00:00:00Z"}
+    root = kyaos.build_delegation_hop(
+        fixture_signer(env, "owner"),
+        **common,
+        invoker=did("parent"),
+        parent_capability=service,
+        allowed_action=["read:orders", "write:orders"],
+        status_entry=fixture_root["credentialStatus"],
+        on_behalf_of=did("owner"),
+        issuer_type="user",
+    )
+    leaf = kyaos.build_delegation_hop(
+        fixture_signer(env, "parent"),
+        **common,
+        invoker=did("agent"),
+        parent_capability=root["id"],
+        allowed_action=["read:orders"],
+        status_entry=fixture_leaf["credentialStatus"],
+        on_behalf_of=did("owner"),
+        issuer_type="agent",
+    )
+    caller = strict.authorize(call([root, leaf]))
+    assert (caller.auth_method, caller.agent_did, caller.level, caller.scopes) == ("kyaos", did("agent"), "L3", ["read:orders"])
+    # Switched off, the gate reads the older chain as before.
+    lenient = gate(verifier=create_local_verifier(fixture_verifier_options(service, env=env, cards=cards, require_link_origin=False)), tool_scopes={"lookup_order": ["read:orders"]})
+    assert lenient.authorize(call(chain)).level == "L3"
+
+
+@needs_fixtures
 def test_refuses_every_refused_chain_and_status_fixture_with_its_reasons_and_never_falls_back() -> None:
     env = load_environment()
     service, agent = env["keys"]["service"]["did"], env["keys"]["agent"]["did"]
@@ -404,28 +458,26 @@ def test_refuses_every_refused_chain_and_status_fixture_with_its_reasons_and_nev
     assert lookups == []
 
 
-def test_the_helix_audit_sink_records_a_kyaos_caller_at_its_level_and_refuses_an_error_answer() -> None:
-    from helix_mcp_middleware import create_helix_audit_sink
-
-    posted: List[Dict[str, Any]] = []
-
-    class Http:
-        def __init__(self, status: int) -> None:
-            self.status = status
-
-        def post(self, url: str, **kwargs: Any) -> Any:
-            posted.append(json.loads(kwargs["data"]))
-            return type("Res", (), {"status_code": self.status})()
+def test_the_trails_sink_records_a_kyaos_caller_at_its_level_and_lets_a_failed_write_propagate() -> None:
+    from helix_mcp_middleware import create_mcp_audit_trail
+    from helix_sdk.audit import MemoryAuditSink
 
     # A-1's typed trail over F-2's caller: proof.verified at the derived level (_CACHED: not every status read live).
-    sink = create_helix_audit_sink("http://api.test", "hak", service_did="did:web:svc", http=Http(201))
+    memory = MemoryAuditSink()
+    sink = create_mcp_audit_trail(memory, "did:web:svc").tool_audit_sink()
     sink({"event": "AUTHZ_GRANTED", "result": "allowed", "timestamp": "t", "authMethod": "kyaos", "agentDid": "did:key:z6Mkagent", "level": "L3", "fresh": False, "effectiveScopes": ["orders:read"]})
+    posted = memory.events
     assert [event["eventType"] for event in posted] == ["proof.verified", "authorization.approved"]
     assert posted[0]["details"]["verificationCode"] == "KYAOS_PROOF_L3_CACHED"
     assert posted[0]["actor"] == {"kind": "pairwise_did", "did": "did:key:z6Mkagent"}
     assert posted[1]["authorization"] == {"source": "delegation", "decision": "allowed"}
+
+    class Refusing:
+        def append(self, entry: Any) -> None:
+            raise RuntimeError("responded 500")
+
     with pytest.raises(RuntimeError, match="500"):
-        create_helix_audit_sink("http://api.test", "hak", service_did="did:web:svc", http=Http(500))(
+        create_mcp_audit_trail(Refusing(), "did:web:svc").tool_audit_sink()(
             {"event": "AUTHZ_GRANTED", "result": "allowed", "timestamp": "t", "authMethod": "kyaos", "agentDid": "did:key:z6Mk", "effectiveScopes": []}
         )
 

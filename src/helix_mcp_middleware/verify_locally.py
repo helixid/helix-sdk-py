@@ -31,9 +31,9 @@ resolution only:
 The Helix API is never asked: a call verifies with the API down, and a
 credential issued by any Helix deployment verifies here from the presented
 artifacts and public resolution alone (stories rule 4). Each verification is
-handed to ``report_verification``, the hook story A-1's audit trail
-connects; until it is, the default says once that verifications go
-unrecorded.
+handed to ``report_verification``. ``HelixMcpGate`` connects it to its audit
+trail by itself; without a hook (or with the gate's audit off) the default
+says once that verifications go unrecorded, and why.
 """
 
 from __future__ import annotations
@@ -146,6 +146,13 @@ class LocalVerifierOptions:
     """Milliseconds since the epoch; default the system clock."""
     log: Optional[Callable[[str], Any]] = None
     """Where the default report hook writes; default stderr."""
+    require_link_origin: bool = True
+    """Every link of a carried chain must say who the chain acts on behalf of
+    (``credentialSubject.onBehalfOf``, ``issuerType``); default True. The first
+    link's issuer is then checked against what it says: a user publishes no
+    agent card; an agent that starts a hand-off must not be revoked and must
+    hold every scope it hands on. False reads links without the fields as
+    before (links made before 2026-11-28)."""
 
 
 MiddlewareVerifierOptions = LocalVerifierOptions
@@ -187,8 +194,11 @@ def _stderr(message: str) -> None:
     print(message, file=sys.stderr)
 
 
-def unrecorded_reporter(log: Optional[Callable[[str], Any]] = None) -> ReportVerification:
-    """The default ``report_verification``: says once that verifications go unrecorded until story A-1 connects the trail."""
+def unrecorded_reporter(log: Optional[Callable[[str], Any]] = None, reason: str = "no report_verification hook is set") -> ReportVerification:
+    """The default ``report_verification``: says once that verifications go
+    unrecorded, and why (``reason``; default: no hook is set). ``HelixMcpGate``
+    connects the hook itself when its audit is on, so this line appears there
+    only when audit is really off."""
     write = log or _stderr
     said = [False]
 
@@ -196,9 +206,17 @@ def unrecorded_reporter(log: Optional[Callable[[str], Any]] = None) -> ReportVer
         if said[0]:
             return
         said[0] = True
-        write("[kya-os] local verifications are unrecorded: no report_verification hook is set (story A-1 connects the audit trail)")
+        write(f"[kya-os] local verifications are unrecorded: {reason}")
 
     return report
+
+
+def recorded_by_audit_trail(_entry: VerificationReport) -> None:
+    """The report hook of a verifier whose gate records through an audit
+    trail: the decision event the trail records for the same call already
+    carries the verification (level, first reason), so nothing more is
+    written here."""
+    return None
 
 
 async def _awaited(value: Any) -> Any:
@@ -322,6 +340,8 @@ class LocalVerifier:
                 base[name] = value
         if options.allow_own_authority:
             base["allow_own_authority"] = True
+        # On unless switched off: a link that left the fields out would skip the starting-agent check.
+        base["require_link_origin"] = options.require_link_origin is not False
         self.allow_own_authority = options.allow_own_authority
         self._has_catalog = options.catalog is not None
         self._base = base

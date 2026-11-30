@@ -39,6 +39,12 @@ class AuditRecorderSubmission:
 
 
 class AuditRecorderClient(Protocol):
+    """The recorder port: authority fields are deliberately absent. A client
+    may also offer ``check(producer)`` (``HttpAuditRecorderClient`` does):
+    whether it could submit for ``producer`` (a DID) right now. It returns
+    when the recorder is reachable and accepts the credential for that
+    producer, and raises with the reason otherwise. Nothing is recorded."""
+
     def submit(self, submission: AuditRecorderSubmission) -> SignedAuditEntry: ...
 
 
@@ -85,20 +91,61 @@ def audit_submission_wire(submission: AuditRecorderSubmission) -> Dict[str, Any]
 
 
 class HttpAuditRecorderClient:
-    """The recorder over HTTP: ``POST /v1/audit/submissions``, answered with ``{"entry": ...}``."""
+    """The recorder over HTTP: ``POST /v1/audit/submissions``, answered with
+    ``{"entry": ...}``; ``check()`` asks ``POST /v1/audit/check``, which
+    records nothing. ``api_key`` is the service's API key (hosted HelixID), or
+    a self-hosted server's admin key, sent as the bearer token."""
 
     def __init__(self, base_url: str, api_key: str, timeout_seconds: float = 5.0, http: Any = None) -> None:
-        self._url = f"{base_url.rstrip('/')}/v1/audit/submissions"
+        #: The base URL as given, without trailing slashes.
+        self.base_url = base_url.rstrip("/")
+        self._url = f"{self.base_url}/v1/audit/submissions"
         self._api_key = api_key
         self._timeout = timeout_seconds
         self._http = http
 
-    def submit(self, submission: AuditRecorderSubmission) -> SignedAuditEntry:
+    def _client(self) -> Any:
         client = self._http
         if client is None:
             import requests
 
             client = requests
+        return client
+
+    def check(self, producer: str) -> None:
+        """Whether this client could submit for ``producer`` (a DID) right
+        now: returns when the recorder is reachable and accepts the key for
+        that producer, raises ``AuditDeliveryError`` with the reason
+        otherwise. Nothing is recorded."""
+        try:
+            res = self._client().post(
+                f"{self.base_url}/v1/audit/check",
+                json={"producer": producer},
+                headers={"authorization": f"Bearer {self._api_key}"},
+                timeout=self._timeout,
+            )
+        except Exception as error:  # noqa: BLE001 - any transport failure is "could not be reached"
+            raise AuditDeliveryError(f"{self.base_url} could not be reached") from error
+        status = res.status_code
+        if 200 <= status < 300:
+            return
+        try:
+            body = res.json()
+        except Exception:  # noqa: BLE001 - a body that is not JSON names no code
+            body = None
+        error_body = body.get("error") if isinstance(body, dict) else None
+        code = error_body.get("code") if isinstance(error_body, dict) else None
+        if not isinstance(code, str):
+            code = None
+        # The hosted API answers an unknown or revoked key with 403 ACCOUNT_AUTH_REQUIRED, a self-hosted server with 401.
+        if status == 401 or code == "ACCOUNT_AUTH_REQUIRED":
+            raise AuditDeliveryError(f"{self.base_url} refused the API key ({status})", status, code)
+        if status == 403:
+            raise AuditDeliveryError(f"this API key cannot write audit for {producer} (403)", 403, code)
+        raise AuditDeliveryError(f"{self.base_url}/v1/audit/check answered {status}{f' {code}' if code else ''}", status, code)
+
+    def submit(self, submission: AuditRecorderSubmission) -> SignedAuditEntry:
+        client = self._client()
         try:
             res = client.post(
                 self._url,

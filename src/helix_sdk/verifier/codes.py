@@ -66,6 +66,13 @@ class ReasonCodes:
     LEAF_INVOKER_MISMATCH = "leaf_invoker_mismatch"
     ROOT_NOT_RESPONSIBLE_PARTY = "root_not_responsible_party"
     ACTION_NOT_DELEGATED = "action_not_delegated"
+    # Who the chain acts on behalf of (Harish, 2026-11-28): ``onBehalfOf`` and ``issuerType`` on each link.
+    LINK_ORIGIN_MISMATCH = "link_origin_mismatch"
+    STARTING_AGENT_UNAUTHORIZED = "starting_agent_unauthorized"
+    #: An agent that signed a link has more links below it than its base visas allow.
+    DELEGATION_DEPTH_EXCEEDED = "delegation_depth_exceeded"
+    #: An agent that signed a link publishes no delegation depth limit the service can read.
+    DELEGATION_DEPTH_UNKNOWN = "delegation_depth_unknown"
 
     # Status lists (SPEC.md section 6.6, story L3-C's reads).
     STATUS_UNAVAILABLE = "status_unavailable"

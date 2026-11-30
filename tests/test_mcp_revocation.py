@@ -179,6 +179,7 @@ def instance(world: Dict[str, Any], lists: FixtureLists, store: Any, clock: Call
         "nonce_store": MemoryNonceStore(now_ms=clock),
         "clock": clock,
         "report_verification": lambda entry: None,
+        "require_link_origin": False,
         **options,
     }
     return create_local_verifier(LocalVerifierOptions(**settings))

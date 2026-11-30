@@ -18,8 +18,8 @@ with its own reason code; it never skips the check. Cross-border rule
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Union
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ..credentials import (
     MAX_DELEGATION_DEPTH,
@@ -28,6 +28,7 @@ from ..credentials import (
     TrustedIssuers,
     derive_conformance_level,
     derive_effective_scopes,
+    link_origin_problems,
     validate_json_schema,
     verify_data_integrity,
 )
@@ -107,6 +108,14 @@ class VerifierOptions:
     (SPEC-ENTITY-CARD section 11.1 step 6), so it gets no scopes this way."""
     own_authority_catalog: Optional[Sequence[str]] = None
     """The scopes own authority may grant, in place of ``catalog``; a call with a chain still uses ``catalog``."""
+    require_link_origin: bool = False
+    """Whether every link must say who the chain acts on behalf of
+    (``credentialSubject.onBehalfOf`` and ``issuerType``; Harish, 2026-11-28).
+    Default False: the fields are checked wherever a link carries them (they
+    must agree with the chain, and the first link's issuer must be what it
+    says: a user with no agent card, or an agent with one that is not
+    revoked and holds every scope the link hands on), and a link without
+    them is read as before. True refuses a link without them."""
 
     @classmethod
     def from_dict(cls, options: Mapping[str, Any]) -> "VerifierOptions":
@@ -127,6 +136,7 @@ class VerifierOptions:
             "liveStatus": "live_status",
             "allowOwnAuthority": "allow_own_authority",
             "ownAuthorityCatalog": "own_authority_catalog",
+            "requireLinkOrigin": "require_link_origin",
         }
         return cls(**{names[key]: value for key, value in options.items() if key in names})
 
@@ -139,6 +149,10 @@ class ChainSummary:
     invocation_target: Optional[str] = None
     allowed_action: List[str] = field(default_factory=list)
     fresh: bool = True
+    on_behalf_of: Optional[str] = None
+    """Who the chain acts on behalf of, when its links say: the issuer of the first link."""
+    started_by: Optional[str] = None
+    """What started the chain, when its first link says: a ``user`` (consent) or an ``agent`` (hand-off)."""
 
     def to_dict(self) -> Dict[str, Any]:
         """The camelCase form the shared fixtures record."""
@@ -151,6 +165,10 @@ class ChainSummary:
             out["invocationTarget"] = self.invocation_target
         out["allowedAction"] = list(self.allowed_action)
         out["fresh"] = self.fresh
+        if self.on_behalf_of is not None:
+            out["onBehalfOf"] = self.on_behalf_of
+        if self.started_by is not None:
+            out["startedBy"] = self.started_by
         return out
 
 
@@ -201,7 +219,7 @@ class _Refusals:
 
 
 def _refused(refusals: _Refusals, summary: ChainSummary, **extra: Any) -> VerifierResult:
-    summary = ChainSummary(summary.depth, summary.responsible_party, summary.leaf_invoker, summary.invocation_target, [], False)
+    summary = replace(summary, allowed_action=[], fresh=False)
     result = VerifierResult(False, "L1", [], list(refusals.reasons), list(refusals.messages), summary, CapabilityCheck(), False, [])
     for name, value in extra.items():
         setattr(result, name, value)
@@ -224,6 +242,217 @@ def _revocation_seam(seams: VerifierSeams, options: VerifierOptions) -> Optional
     if callable(seams.check_revocation):
         return seams.check_revocation
     return revocation_checker_of(seams.fetch_status_list, options.max_clock_skew_ms) if callable(seams.fetch_status_list) else None
+
+
+def _card_revocation_verdict(
+    card: Mapping[str, Any],
+    did: str,
+    checker: RevocationChecker,
+    resolve_did: Optional[DidResolver],
+    context: RevocationContext,
+) -> RevocationVerdict:
+    """The verdict on a card's own ``revocation`` entry: read as each DID that may
+    keep its list (:func:`card_list_issuers`) until one of them signed it. A
+    checker that raises reads as revoked (``status_unavailable``)."""
+    entry = {"type": "BitstringStatusListEntry", "statusPurpose": "revocation", **card["revocation"]}
+    verdict = RevocationVerdict(True, False, ReasonCodes.STATUS_UNAVAILABLE, "the revocation check did not run")
+    # One controller is the rule; a document naming several is read for each until one of them signed the list.
+    for list_issuer in card_list_issuers(did, resolve_did):
+        try:
+            verdict = checker({"issuer": list_issuer, "credentialStatus": entry}, context)
+        except Exception as exc:  # noqa: BLE001 - a checker that raises fails closed
+            verdict = RevocationVerdict(True, False, ReasonCodes.STATUS_UNAVAILABLE, f"the revocation check failed: {exc}")
+        if not verdict.revoked or verdict.code != ReasonCodes.STATUS_LIST_MISMATCH:
+            break
+    return verdict
+
+
+@dataclass
+class _ChainStart:
+    refusal: Optional[Tuple[str, str]] = None
+    #: The starting agent's verified capabilities; None when a user started the chain.
+    scopes: Optional[List[str]] = None
+    #: The starting agent's delegation depth limit, when it is an agent and names one.
+    max_delegation_depth: Optional[int] = None
+    fresh: bool = False
+
+
+@dataclass
+class _SignerLabels:
+    """How a refusal names an agent that signed a link: the starting agent, or the one that signed hop ``n``."""
+
+    #: "the starting agent" or "the agent that signed hop 2".
+    who: str
+    #: "the first link" or "hop 2".
+    link: str
+
+
+@dataclass
+class _SigningAgent:
+    """An agent that signed a link, as its card shows it: a refusal, or its card and what its base visas verify."""
+
+    refusal: Optional[Tuple[str, str]] = None
+    card: Optional[Mapping[str, Any]] = None
+    check: CapabilityCheck = field(default_factory=CapabilityCheck)
+    fresh: bool = False
+
+
+_UNREAD: Any = object()
+"""The card argument of :func:`_read_signing_agent` when the caller has not read the card yet."""
+
+
+def _read_signing_agent(
+    did: str,
+    labels: _SignerLabels,
+    seams: VerifierSeams,
+    options: VerifierOptions,
+    *,
+    now_ms: int,
+    reads: Dict[str, StatusListRead],
+    scopes: Sequence[str],
+    card: Any = _UNREAD,
+) -> _SigningAgent:
+    """An agent that signed a link, read from its card: it publishes one, the card
+    is its own and an agent's, it is not revoked, and its base visas
+    (attestations) verify. The caller then checks what it needs: the scopes the
+    link hands on, the depth limit."""
+
+    def refuse(code: str, message: str) -> _SigningAgent:
+        return _SigningAgent(refusal=(code, message))
+
+    value = card
+    if value is _UNREAD:
+        if not callable(seams.resolve_card):
+            return refuse(ReasonCodes.CARD_UNRESOLVABLE, f"no resolve_card seam: whether {labels.link}'s issuer {did} is an agent cannot be read")
+        try:
+            value = seams.resolve_card(did)
+        except Exception as exc:  # noqa: BLE001
+            return refuse(ReasonCodes.CARD_UNRESOLVABLE, f"the card of {labels.link}'s issuer {did} could not be read: {exc}")
+    if value is None:
+        return refuse(ReasonCodes.LINK_ORIGIN_MISMATCH, f"{labels.link} says an agent issued it, but {did} publishes no Entity Card")
+    problems = validate_entity_card(value)
+    if problems:
+        return refuse(ReasonCodes.CARD_MALFORMED, f"{labels.who}'s card: {'; '.join(problems)}")
+    agent_card: Mapping[str, Any] = value
+    if agent_card["id"] != did:
+        return refuse(ReasonCodes.CARD_SUBJECT_MISMATCH, f"{labels.who}'s card is {agent_card['id']}'s, not {did}'s")
+    if agent_card.get("entityType") != "agent":
+        return refuse(ReasonCodes.LINK_ORIGIN_MISMATCH, f"{labels.link} says an agent issued it, but {did} is a {agent_card.get('entityType')}")
+    fresh = True
+    if agent_card.get("revocation") is not None:
+        checker = _revocation_seam(seams, options)
+        if checker is None:
+            return refuse(ReasonCodes.STATUS_SEAM_MISSING, f"no fetch_status_list seam: {labels.who}'s revocation entry cannot be read")
+        verdict = _card_revocation_verdict(agent_card, did, checker, seams.resolve_did, RevocationContext(now_ms=now_ms, scopes=scopes, reads=reads, live=options.live_status))
+        if verdict.revoked:
+            return refuse(verdict.code or ReasonCodes.STATUS_REVOKED, f"{labels.who} {did}: {verdict.message or 'revoked'}")
+        fresh = verdict.fresh
+    assert seams.resolve_did is not None
+    capabilities = agent_card.get("capabilities")
+    check = check_capabilities(
+        capabilities if isinstance(capabilities, list) else [],
+        seams.resolve_did,
+        subject_did=did,
+        now_ms=now_ms,
+        trusted_issuers=seams.trusted_issuers,
+        max_clock_skew_ms=options.max_clock_skew_ms,
+        fetch_status_list=seams.fetch_status_list,
+        check_revocation=_revocation_seam(seams, options),
+        scopes=scopes,
+        reads=reads,
+        live_status=options.live_status,
+    )
+    return _SigningAgent(card=agent_card, check=check, fresh=fresh and check.fresh)
+
+
+def _check_chain_start(
+    root: Mapping[str, Any],
+    started_by: str,
+    seams: VerifierSeams,
+    options: VerifierOptions,
+    *,
+    now_ms: int,
+    reads: Dict[str, StatusListRead],
+    scopes: Sequence[str],
+) -> _ChainStart:
+    """The first link's issuer against what the link says it is (Harish,
+    2026-11-28). A ``user`` publishes no agent card. An ``agent`` publishes one,
+    is not revoked, and holds every scope the link hands on: a hand-off gives
+    nothing the starting agent does not have itself."""
+    starter: str = root["issuer"]
+
+    def refuse(code: str, message: str) -> _ChainStart:
+        return _ChainStart(refusal=(code, message))
+
+    if not callable(seams.resolve_card):
+        # A did:key has no DID document to anchor a card to: with no card seam, a user's did:key is taken as a user.
+        if started_by == "user" and starter.startswith("did:key:"):
+            return _ChainStart(fresh=True)
+        return refuse(ReasonCodes.CARD_UNRESOLVABLE, f"no resolve_card seam: whether the first link's issuer {starter} is {'a user' if started_by == 'user' else 'an agent'} cannot be read")
+    try:
+        value = seams.resolve_card(starter)
+    except Exception as exc:  # noqa: BLE001
+        return refuse(ReasonCodes.CARD_UNRESOLVABLE, f"the card of the first link's issuer {starter} could not be read: {exc}")
+    if started_by == "user":
+        return refuse(ReasonCodes.LINK_ORIGIN_MISMATCH, f"the first link says a user issued it, but {starter} publishes an Entity Card") if value is not None else _ChainStart(fresh=True)
+    agent = _read_signing_agent(starter, _SignerLabels("the starting agent", "the first link"), seams, options, now_ms=now_ms, reads=reads, scopes=scopes, card=value)
+    if agent.refusal is not None:
+        return _ChainStart(refusal=agent.refusal)
+    missing = [scope for scope in root["credentialSubject"]["allowedAction"] if scope not in agent.check.verified]
+    if missing:
+        return refuse(ReasonCodes.STARTING_AGENT_UNAUTHORIZED, f"the starting agent {starter} does not hold {', '.join(missing)}, which its link hands on")
+    return _ChainStart(scopes=list(agent.check.verified), max_delegation_depth=agent.check.max_delegation_depth, fresh=agent.fresh)
+
+
+def _check_delegation_depth(
+    hops: Sequence[Mapping[str, Any]],
+    start_checked: bool,
+    start_limit: Optional[int],
+    seams: VerifierSeams,
+    options: VerifierOptions,
+    *,
+    now_ms: int,
+    reads: Dict[str, StatusListRead],
+    scopes: Sequence[str],
+) -> Optional[Tuple[str, str]]:
+    """Every agent that signed a link of the chain (a link that says
+    ``issuerType: agent``) must allow the links below it (Harish, 2026-11-30):
+    the smallest ``maxDelegationDepth`` among its base visas is how many links
+    may sit below it. An agent whose limit cannot be read is refused. The
+    starting agent's limit is already in hand when ``start_checked``; the
+    others are read from their cards."""
+    for index, hop in enumerate(hops):
+        if hop["credentialSubject"].get("issuerType") != "agent":
+            continue
+        below = len(hops) - index
+        if index == 0 and start_checked:
+            limit = start_limit
+        else:
+            agent = _read_signing_agent(hop["issuer"], _SignerLabels(f"the agent that signed hop {index}", f"hop {index}"), seams, options, now_ms=now_ms, reads=reads, scopes=scopes)
+            if agent.refusal is not None:
+                return agent.refusal
+            limit = agent.check.max_delegation_depth
+        if limit is None:
+            return (ReasonCodes.DELEGATION_DEPTH_UNKNOWN, f"{hop['issuer']}, which signed hop {index}, names no delegation depth limit in its base visas")
+        if below > limit:
+            return (ReasonCodes.DELEGATION_DEPTH_EXCEEDED, f"{hop['issuer']} allows {limit} link(s) below it; hop {index} puts {below} below it")
+    return None
+
+
+def card_list_issuers(agent_did: str, resolve_did: Optional[DidResolver]) -> List[str]:
+    """Who issued the identity credential behind an agent's card, and so keeps
+    the list its ``revocation`` entry names: the top-level ``controller`` of the
+    agent's DID document (its account's DID; one DID, or each of several), and
+    the agent's own DID when the document names none or cannot be read."""
+    if not callable(resolve_did):
+        return [agent_did]
+    try:
+        document = resolve_did(agent_did)
+    except Exception:  # noqa: BLE001 - a document that cannot be read names no controller
+        return [agent_did]
+    controller = document.get("controller") if isinstance(document, Mapping) else None
+    named = [did for did in (controller if isinstance(controller, list) else [controller]) if isinstance(did, str) and did.startswith("did:")]
+    return list(dict.fromkeys(named)) if named else [agent_did]
 
 
 def _request_scopes(options: VerifierOptions, allowed_action: Sequence[str]) -> Sequence[str]:
@@ -308,6 +537,9 @@ def verify(
     # 6. The chain: local rules, the leaf join, trusted roots, the action, each hop's proof, each hop's status.
     summary = ChainSummary()
     leaf_allowed_action: List[str] = []
+    # The verified capabilities of the agent that started the chain, when an agent did: the scopes are intersected with them.
+    starting_agent_scopes: Optional[List[str]] = None
+    starting_agent_limit: Optional[int] = None
     chain_fresh = True
     if hops is not None:
         evaluation = evaluate_delegation_chain_rules(
@@ -352,6 +584,40 @@ def verify(
         summary.fresh = chain_fresh
         leaf_allowed_action = evaluation.allowed_action
 
+        # 6b. Who the chain acts on behalf of (Harish, 2026-11-28): each link's onBehalfOf and issuerType
+        #     against the chain itself, then the first link's issuer against what it says it is.
+        origin_problems = link_origin_problems(hops, options.require_link_origin is True)
+        if origin_problems:
+            for problem in origin_problems:
+                refusals.add(ReasonCodes.LINK_ORIGIN_MISMATCH, problem)
+            return _refused(refusals, summary, **proved)
+        started_by = root["credentialSubject"].get("issuerType")
+        if started_by is not None:
+            summary.on_behalf_of = root["issuer"]
+            summary.started_by = started_by
+            start = _check_chain_start(root, started_by, seams, options, now_ms=now, reads=reads, scopes=_request_scopes(options, evaluation.allowed_action))
+            if start.refusal is not None:
+                refusals.add(*start.refusal)
+                return _refused(refusals, summary, **proved)
+            starting_agent_scopes = start.scopes
+            starting_agent_limit = start.max_delegation_depth
+            chain_fresh = chain_fresh and start.fresh
+            summary.fresh = chain_fresh
+        # 6c. The delegation depth limit of every agent that signed a link (Harish, 2026-11-30).
+        depth_refusal = _check_delegation_depth(
+            hops,
+            started_by == "agent",
+            starting_agent_limit,
+            seams,
+            options,
+            now_ms=now,
+            reads=reads,
+            scopes=_request_scopes(options, evaluation.allowed_action),
+        )
+        if depth_refusal is not None:
+            refusals.add(*depth_refusal)
+            return _refused(refusals, summary, **proved)
+
     # 7. The card: its shape, the responsibleParty gate and its attestations. Without a proof the
     #    card is the leaf delegate's, which the chain names but nothing proves.
     agent_did = proof_did if proof_did is not None else summary.leaf_invoker
@@ -378,8 +644,10 @@ def verify(
             refusals.add(ReasonCodes.ROOT_NOT_RESPONSIBLE_PARTY, f"the root issuer {summary.responsible_party} is not the card's responsibleParty {responsible}")
             return _refused(refusals, summary, **proved)
     # The card's own revocation entry (SPEC-ENTITY-CARD section 10.3; Cleanup, Harish's pick A): a
-    # revoked agent is refused. The list's keeper is the card's DID unless the configuration binds the
-    # URL (status_list_issuers) to another issuer, as a Helix card's list is bound to Helix.
+    # revoked agent is refused. The entry is the agent's identity credential's, which its account
+    # issues (Harish, 2026-11-28): the list is kept by the controller the agent's DID document names,
+    # and by the agent's own DID when the document names none. A configured binding
+    # (status_list_issuers) still decides first.
     card_fresh = True
     card_revocation = entity_card.get("revocation") if entity_card is not None else None
     if entity_card is not None and card_revocation is not None:
@@ -387,14 +655,13 @@ def verify(
         if card_checker is None:
             refusals.add(ReasonCodes.STATUS_SEAM_MISSING, "no fetch_status_list seam: the card's revocation entry cannot be read")
             return _refused(refusals, summary, **proved)
-        entry = {"type": "BitstringStatusListEntry", "statusPurpose": "revocation", **card_revocation}
-        try:
-            card_verdict = card_checker(
-                {"issuer": entity_card["id"], "credentialStatus": entry},
-                RevocationContext(now_ms=now, scopes=_request_scopes(options, leaf_allowed_action), reads=reads, live=options.live_status),
-            )
-        except Exception as exc:  # noqa: BLE001 - a checker that raises fails closed
-            card_verdict = RevocationVerdict(True, False, ReasonCodes.STATUS_UNAVAILABLE, f"the revocation check failed: {exc}")
+        card_verdict = _card_revocation_verdict(
+            entity_card,
+            agent_did,
+            card_checker,
+            seams.resolve_did,
+            RevocationContext(now_ms=now, scopes=_request_scopes(options, leaf_allowed_action), reads=reads, live=options.live_status),
+        )
         if card_verdict.revoked:
             refusals.add(card_verdict.code or ReasonCodes.STATUS_REVOKED, f"the card's revocation entry: {card_verdict.message or 'revoked'}")
             return _refused(refusals, summary, **proved)
@@ -426,6 +693,9 @@ def verify(
     else:
         catalog = options.catalog if options.catalog is not None else leaf_allowed_action
         effective_scopes = derive_effective_scopes(capabilities.verified, leaf_allowed_action, catalog)
+    # A hand-off cannot give more than the agent that started it holds.
+    if starting_agent_scopes is not None:
+        effective_scopes = [scope for scope in effective_scopes if scope in starting_agent_scopes]
     fresh = chain_fresh and capabilities.fresh and card_fresh
     proof_floor = proof_did is not None
     level = derive_conformance_level({"verified": capabilities.verified, "unverified": capabilities.unverified}, proof_floor, fresh)

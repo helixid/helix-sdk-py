@@ -12,9 +12,8 @@ BaseTool subclass with `required_scope: str = "read:orders"`), defaulting
 to allow when absent -- same default-allow rule as the LangChain and JS
 versions.
 
-Agent self-custody has been retired -- there is no local wallet file to
-read credentialSubject.privilegeScopes from anymore. list_vcs() already
-returns scopes directly on each summary, so this is one API call.
+The agent's scopes come from the API, not from a local wallet file:
+list_vcs() returns scopes directly on each summary, so this is one API call.
 """
 
 from __future__ import annotations

@@ -3,9 +3,10 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #    http://www.apache.org/licenses/LICENSE-2.0
-"""Story A-2 through the order-management sample over its ASGI stack: no
-refund without a recorded intent, the degraded marker when the completion
-is not recorded. Needs the `mcp` extra, so Python 3.10+ (the SDK's delivery
+"""Story A-2 through the order-management sample over its ASGI stack. With
+required delivery: no refund without a recorded intent, the degraded marker
+when the completion is not recorded. By default (best-effort) the refund
+runs even when nothing can be recorded. Needs the `mcp` extra, so Python 3.10+ (the SDK's delivery
 tests in test_audit_delivery.py run everywhere)."""
 
 from __future__ import annotations
@@ -29,8 +30,10 @@ from mcp_order_management.app import create_order_app  # noqa: E402
 from mcp_order_management.orders import create_order_store  # noqa: E402
 from test_audit_delivery import FakeRecorder  # noqa: E402
 
-def sample(recorder: FakeRecorder) -> Any:
-    audit = create_mcp_audit_trail(create_audit_delivery(recorder), "did:web:orders.example", on_error=lambda error: None)
+def sample(recorder: FakeRecorder, delivery: str = "required") -> Any:
+    audit = create_mcp_audit_trail(
+        create_audit_delivery(recorder, delivery=delivery, on_delivery_failure=lambda error, _event: None), "did:web:orders.example", on_error=lambda error: None
+    )
     store = create_order_store()
     options = MCPMiddlewareOptions(service_did="did:web:orders.example", validate_oauth_token=lambda token: {"sub": "admin", "scopes": ["orders:read", "orders:admin"]}, audit_sink=audit.tool_audit_sink())
     app = create_order_app("http://127.0.0.1:3700/mcp", options, store=store, audit=audit)
@@ -79,3 +82,17 @@ def test_the_sample_records_the_whole_call_when_the_recorder_answers() -> None:
     assert res.json()["result"].get("isError") in (None, False)
     assert store.get("ORD-1001")["status"] == "refunded"
     assert recorder.recorded == ["session.established", "authorization.approved", "tool.call.started", "tool.call.completed"]
+
+
+def test_by_default_best_effort_the_refund_runs_even_when_nothing_can_be_recorded() -> None:
+    recorder = FakeRecorder()
+    recorder.fail_on.update(["session.established", "authorization.approved", "tool.call.started", "tool.call.completed"])
+    client, store = sample(recorder, "best-effort")
+    with client:
+        res = refund(client)
+    assert res.status_code == 200
+    result = res.json()["result"]
+    assert result.get("isError") in (None, False)
+    assert AUDIT_META_KEY not in (result.get("_meta") or {})
+    assert store.get("ORD-1001")["status"] == "refunded"
+    assert recorder.recorded == []

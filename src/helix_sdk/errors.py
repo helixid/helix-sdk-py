@@ -389,10 +389,9 @@ class NeedsAuthorizationError(HelixError):
 
 class ConsentFlowError(HelixError):
     """A step of the consent flow (KYA-OS story L3-H) that did not go through: a
-    consent request, the signed root hop the consent page returned, a renewal or
-    a withdrawal. ``reason`` is one of helix_sdk.consent.ConsentReasons
-    (``step_up_required`` among them), ``status`` the HTTP status Helix answered
-    with, when it answered."""
+    consent request, the grant the consent page returned, a grant lookup or a
+    withdrawal. ``reason`` is one of helix_sdk.consent.ConsentReasons,
+    ``status`` the HTTP status Helix answered with, when it answered."""
 
     def __init__(self, reason: str, message: str = "consent flow failed", status: int = 400, helix_code: Optional[str] = None) -> None:
         details: Dict[str, Any] = {"reason": reason}

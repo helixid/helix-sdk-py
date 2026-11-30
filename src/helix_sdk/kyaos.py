@@ -12,7 +12,7 @@ holder-of-key proof and the carried chain (C-C), the local verifier (F-2,
 C-C) as ``kyaos.verifier``, the signed needs_authorization challenge and the
 resume retry (L3-E), consent at Helix as ``kyaos.consent`` (L3-H), the Helix agent registry and the
 DID check of a service by its URL as ``kyaos.registry``, and reading a server's ``/.well-known/mcp`` discovery
-document (L1-D).
+document (L1-D), and the signing transport for the official MCP client (``helix_transport``).
 
     from helix_sdk import kyaos
     request = kyaos.create_handshake_request(audience="did:web:mcp.example.com")
@@ -72,6 +72,8 @@ from .handshake import (
     within_skew,
 )
 from . import verifier
+from .credentials import DELEGATION_LINK_CONTEXT, build_delegation_hop, first_link_input
+from .hand_off import LINK_COPY_REQUEST_TYP, STATUS_ENTRY_REQUEST_TYP, HandOffError, card_depth_limit, hand_off
 from . import consent
 from . import registry
 from .errors import ConsentFlowError
@@ -118,6 +120,7 @@ from .response_proof import (
     verify_response_proof,
     wire_json,
 )
+from .transport import TRANSPORT_ERROR_CODE, HelixTransport, TransportError, authorization_required_result, helix_transport, read_answer
 from .errors import NeedsAuthorizationError
 from .needs_authorization import (
     DELEGATION_CONTROL_ARGUMENT,
@@ -161,6 +164,10 @@ __all__ = [
     "request_hash_content_digest", "to_proof_request", "with_request_proof",
     # the local verifier (F-2, C-C)
     "verifier",
+    # one delegation link, built and signed here: the first link of a hand-off is the agent's own
+    "DELEGATION_LINK_CONTEXT", "build_delegation_hop", "first_link_input",
+    # a hand-off signed here: the entry on the agent's own list, the link, its own list, the copy Helix keeps
+    "LINK_COPY_REQUEST_TYP", "STATUS_ENTRY_REQUEST_TYP", "HandOffError", "card_depth_limit", "hand_off",
     # needs_authorization and resume (L3-E)
     "DELEGATION_CONTROL_ARGUMENT", "DISPLAY_HINTS", "NEEDS_AUTHORIZATION", "RESUME_CONTROL_ARGUMENT", "ChallengeReasons",
     "HandledChallenge", "NeedsAuthorizationChallenge", "RetriedCall", "find_challenge", "handle_needs_authorization",
@@ -172,4 +179,6 @@ __all__ = [
     # discovery: /.well-known/mcp, client side (L1-D)
     "WELL_KNOWN_MCP_INVALID", "WELL_KNOWN_MCP_PATH", "WellKnownMcpError", "WellKnownMcpProblems",
     "fetch_well_known_mcp", "read_well_known_mcp", "well_known_mcp_url",
+    # the signing transport for the official MCP client
+    "TRANSPORT_ERROR_CODE", "HelixTransport", "TransportError", "authorization_required_result", "helix_transport", "read_answer",
 ]

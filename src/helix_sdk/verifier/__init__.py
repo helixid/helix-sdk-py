@@ -118,7 +118,7 @@ from .verify_request_proof import (
     RequestProofVerification,
     verify_request_proof,
 )
-from ..credentials import derive_conformance_level
+from ..credentials import LINK_ISSUER_TYPES, derive_conformance_level, link_origin_problems
 from .verify import (
     ChainSummary,
     MemoryNonceStore,
@@ -126,6 +126,7 @@ from .verify import (
     VerifierOptions,
     VerifierResult,
     VerifierSeams,
+    card_list_issuers,
     validate_entity_card,
     verify,
 )
@@ -139,6 +140,8 @@ __all__ = [
     "RequestProofSeams",
     "RequestProofVerification",
     "derive_conformance_level",
+    "LINK_ISSUER_TYPES",
+    "link_origin_problems",
     "verify_request_proof",
     "CapabilityCheck",
     "ChainRevocationResult",
@@ -182,6 +185,7 @@ __all__ = [
     "VerifierResult",
     "VerifierSeams",
     "capability_name",
+    "card_list_issuers",
     "check_capabilities",
     "check_chain_revocation",
     "check_status_entry",

@@ -25,10 +25,11 @@ Every request body passes :func:`assert_no_private_material` before it is
 sent (self-custody invariant). The proof messages are the bytes helix-core
 checks (``fixtures/kya-os-helix/custody.json``).
 
-Command line: ``helix-custody init|activate|custody take`` (``take`` alone
-also works; or ``python -m helix_sdk.custody``), the same commands and report
-as helix-sdk-js's ``helix init|activate|custody take``; ``--json`` prints the
-result as JSON instead.
+Command line: ``helix init|activate|custody take`` (``take`` alone also
+works; or ``python -m helix_sdk.custody``), the same command, subcommands and
+report as helix-sdk-js's ``helix``; ``--json`` prints the result as JSON
+instead. ``init`` and ``custody take`` end with what to do next with
+``signing-key.env``.
 """
 
 from __future__ import annotations
@@ -48,7 +49,15 @@ from urllib.parse import quote
 import nacl.signing
 
 from .agent_key import AgentKey, assert_no_private_material, generate_agent_key, to_public_key_jwk
-from .crypto.jws import DEFAULT_KID_FRAGMENT, DEFAULT_SIGNING_KEY_ENV_VAR, EnvSigner, Signer, default_kid_fragment
+from .crypto.jws import (
+    AGENT_DID_ENV_VAR,
+    DEFAULT_KID_FRAGMENT,
+    DEFAULT_SIGNING_KEY_ENV_VAR,
+    EnvSigner,
+    Signer,
+    agent_did_from_env,
+    default_kid_fragment,
+)
 from .entity_card import FetchJson, own_did_web_problem, resolve_entity_card, same_did
 from .keys import _normalize_ed25519_private_key
 
@@ -63,6 +72,9 @@ INIT_FILES = {
     "signing_key": "signing-key.env",
     "summary": "helix-agent.json",
 }
+
+HELIX_API_URL = "https://api.helixid.dev"
+"""HelixID's API: where a Helix-held key signs unless ``api_url`` or ``HELIX_API_URL`` says otherwise."""
 
 # ------------------------------------------------------------------- types
 # The shapes the custody endpoints answer with, as helix-sdk-js types them
@@ -171,6 +183,8 @@ __all__ = [
     "DEFAULT_KID_FRAGMENT",
     "default_kid_fragment",
     "DEFAULT_SIGNING_KEY_ENV_VAR",
+    "AGENT_DID_ENV_VAR",
+    "HELIX_API_URL",
     "INIT_FILES",
     "ChangeCustodyResult",
     "CustodyApiError",
@@ -201,7 +215,9 @@ __all__ = [
     "enrollment_proof_message",
     "helix_init",
     "kid_fragment",
+    "agent_did_from_env",
     "main",
+    "next_steps",
     "rotation_proof",
     "rotation_proof_message",
     "verification_method_of",
@@ -358,10 +374,10 @@ class HelixCustodyClient:
         """``POST /v1/agents``: name, scopes, keyCustody, didHosting, did, ownerDid,
         expiry, requestedDomains (bare hosts or http(s) URLs, published as
         ``#domain-N`` LinkedDomains entries) and maxDelegationDepth (0 to 5,
-        default 0; kept on Helix's custody record, never on a credential: how
-        many hops may sit below the agent in a chain, enforced on the hops
-        Helix signs, POST /v1/grants and /v1/grants/:id/hops; 0 means the agent
-        cannot delegate), and discoverable (registry v3; default true, the
+        default 0: how many links may sit below the agent in a chain, written
+        into each of its base visas, checked by every verifier and by
+        hand_off, and by Helix on the links it signs; 0 means the agent
+        cannot hand work on), and discoverable (registry v3; default true, the
         Console's "Make discoverable": the agent is listed in the Helix agent
         registry once active), passed as given."""
         _assert_own_did(input)
@@ -428,11 +444,16 @@ class HelixCustodialSigner(Signer):
     """The Signer of a custodial (``keyCustody: helix``) agent, service or
     owner: holds no key, asks the Helix API to sign with the key Helix keeps
     in its KeyStore. Custodial subjects are labelled ``custody: helix`` and
-    excluded from conformance claims (SPEC §4.5); their proofs still verify."""
+    excluded from conformance claims (SPEC §4.5); their proofs still verify.
+
+    With no arguments it reads ``HELIX_AGENT_DID`` and ``HELIX_API_KEY`` (the
+    agent's API key) from ``env`` (default ``os.environ``) and signs at
+    HelixID's API, or at ``HELIX_API_URL`` when that is set. It refuses to be
+    built without a key to sign with, unless an admin key or a client is given."""
 
     def __init__(
         self,
-        did: str,
+        did: Optional[str] = None,
         api_url: Optional[str] = None,
         kid: Optional[str] = None,
         subject: str = "agent",
@@ -440,15 +461,28 @@ class HelixCustodialSigner(Signer):
         api_key: Optional[str] = None,
         http: Optional[HttpCall] = None,
         client: Optional[HelixCustodyClient] = None,
+        env: Optional[Mapping[str, str]] = None,
     ) -> None:
+        source = env if env is not None else os.environ
+
+        def setting(name: str) -> Optional[str]:
+            value = (source.get(name) or "").strip()
+            return value or None
+
+        if did is None:
+            did = agent_did_from_env(source, "HelixCustodialSigner")
         if not isinstance(did, str) or not did.startswith("did:"):
             raise ValueError("HelixCustodialSigner: did must be a DID")
         self.did = did
         self.kid = kid_fragment(did, kid)
         self._subject = subject
-        if client is None and not api_url:
-            raise ValueError("HelixCustodialSigner: api_url or client is required")
-        self._client = client or HelixCustodyClient(api_url or "", admin_api_key=admin_api_key, api_key=api_key, http=http)
+        if api_key is None and admin_api_key is None:
+            api_key = setting("HELIX_API_KEY")
+        if client is None and api_key is None and admin_api_key is None:
+            raise ValueError("HelixCustodialSigner: pass api_key, or set HELIX_API_KEY (the agent's API key)")
+        self._client = client or HelixCustodyClient(
+            api_url or setting("HELIX_API_URL") or HELIX_API_URL, admin_api_key=admin_api_key, api_key=api_key, http=http
+        )
 
     @property
     def verification_method_id(self) -> str:
@@ -525,10 +559,11 @@ def _write_json(path: str, value: Any) -> None:
     Path(path).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
-def _write_signing_key(path: str, did: str, kid: str, fragment: str, env_var: str, seed: bytes) -> None:
+def _write_signing_key(path: str, did: str, kid: str, env_var: str, seed: bytes) -> None:
+    """The two variables an agent needs, ``HELIX_AGENT_DID`` and the key; no key id (``EnvSigner.from_env`` finds it)."""
     content = (
         f"# The private key of {did} ({kid}). Self-custody: it never leaves this host.\n"
-        f"HELIX_AGENT_DID={did}\nHELIX_AGENT_KID={fragment}\n{env_var}={seed.hex()}\n"
+        f"{AGENT_DID_ENV_VAR}={did}\n{env_var}={seed.hex()}\n"
     )
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
@@ -577,7 +612,7 @@ def helix_init(
     files = _files(out)
     _write_json(files["did_document"], documents["didDocument"])
     _write_json(files["card"], documents["card"])
-    _write_signing_key(files["signing_key"], agent_did, full_kid, fragment, env_var, seed)
+    _write_signing_key(files["signing_key"], agent_did, full_kid, env_var, seed)
     _write_json(
         files["summary"],
         {
@@ -683,17 +718,17 @@ def change_to_self_custody(
     if overlap_seconds is not None:
         body["overlapSeconds"] = overlap_seconds
     result = client.change_custody(did, subject, **body)
-    files = _write_key_files(out_dir, did, full_kid, fragment, env_var, seed, public_key_jwk, result)
+    files = _write_key_files(out_dir, did, full_kid, env_var, seed, public_key_jwk, result)
     return {"result": result, "files": files}
 
 
 def _write_key_files(
-    out_dir: str, did: str, full_kid: str, fragment: str, env_var: str, seed: bytes, public_key_jwk: Mapping[str, Any], result: Mapping[str, Any]
+    out_dir: str, did: str, full_kid: str, env_var: str, seed: bytes, public_key_jwk: Mapping[str, Any], result: Mapping[str, Any]
 ) -> Dict[str, str]:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     files = _files(out)
-    _write_signing_key(files["signing_key"], did, full_kid, fragment, env_var, seed)
+    _write_signing_key(files["signing_key"], did, full_kid, env_var, seed)
     documents = result.get("documents") or {}
     _write_json(
         files["summary"],
@@ -753,7 +788,7 @@ def rotate_key(
     if overlap_seconds is not None:
         body["overlapSeconds"] = overlap_seconds
     result = client.rotate_key(did, subject, **body)
-    files = _write_key_files(out_dir, did, full_kid, fragment, env_var, seed, public_key_jwk, result)
+    files = _write_key_files(out_dir, did, full_kid, env_var, seed, public_key_jwk, result)
     return {"result": result, "files": files}
 
 
@@ -772,6 +807,29 @@ def _report(result: HelixInitResult, out: TextIO) -> None:
     out.write(f"            {result.files['summary']}\n")
     if result.vc_id:
         out.write(f"Credential: {result.vc_id}\n")
+
+
+def next_steps(signing_key_file: str, env_var: str = DEFAULT_SIGNING_KEY_ENV_VAR) -> List[str]:
+    """What to do next with the key file: which file is secret, and the one line that loads it."""
+    return [
+        "",
+        "Next steps:",
+        f"  1. {signing_key_file} is secret: it holds the agent's private key. Keep it on this host, out of version control and out of logs.",
+        f"  2. It sets the two variables the SDK reads, {AGENT_DID_ENV_VAR} and {env_var}. Load it where the agent runs, for example:",
+        f"       set -a; . {signing_key_file}; set +a",
+        "  3. In code, nothing else to pass:" if env_var == DEFAULT_SIGNING_KEY_ENV_VAR else "  3. In code, name the key's variable:",
+        "       signer = EnvSigner.from_env()                        # helix_sdk (Python)"
+        if env_var == DEFAULT_SIGNING_KEY_ENV_VAR
+        else f'       signer = EnvSigner.from_env(env_var="{env_var}")    # helix_sdk (Python)',
+        "       const signer = await EnvSigner.fromEnv();            // @helixid/sdk-js"
+        if env_var == DEFAULT_SIGNING_KEY_ENV_VAR
+        else f"       const signer = await EnvSigner.fromEnv({{ envVar: '{env_var}' }}); // @helixid/sdk-js",
+    ]
+
+
+def _print_next_steps(signing_key_file: str, out: TextIO, env_var: str = DEFAULT_SIGNING_KEY_ENV_VAR) -> None:
+    for line in next_steps(signing_key_file, env_var):
+        out.write(f"{line}\n")
 
 
 def _init_json(result: HelixInitResult) -> Dict[str, Any]:
@@ -798,6 +856,7 @@ def _print_init(result: HelixInitResult, out_dir: str, out: TextIO) -> None:
         out.write(f"\u26a0 Agent enrolled, waiting for its documents on your domain: {result.did}\n")
     _report(result, out)
     _print_republish(result, out)
+    _print_next_steps(result.files["signing_key"], out, result.env_var)
     if result.status == "pending_resolution":
         out.write("\nPublish the two documents on your domain:\n")
         out.write(f"  {result.files['did_document']}  ->  {result.did_document_url}\n")
@@ -805,7 +864,7 @@ def _print_init(result: HelixInitResult, out_dir: str, out: TextIO) -> None:
         if result.resolution and not result.resolution.get("ok"):
             out.write(f"  (not resolving yet: {result.resolution.get('reason')})\n")
         out.write("Helix activates the agent once both resolve: it checks in the background, and in the console when the agent is open.\n")
-        out.write(f"To check now: helix-custody activate --token <token> --out {out_dir}\n")
+        out.write(f"To check now: helix activate --token <token> --out {out_dir}\n")
 
 
 def _print_activate(result: HelixInitResult, out: TextIO) -> None:
@@ -836,6 +895,7 @@ def _print_take(did: str, out_dir: str, changed: Mapping[str, Any], out: TextIO)
         out.write(f"Hops:         not reissued ({hops.get('note') or 'story C-E'})\n")
     if result.get("publishRequired"):
         out.write(f"Publish the updated did.json and card.json from {out_dir} on your domain.\n")
+    _print_next_steps(changed["files"]["signing_key"], out)
 
 
 def _take_arguments(take: argparse.ArgumentParser, default_api: str) -> None:
@@ -850,7 +910,7 @@ def _take_arguments(take: argparse.ArgumentParser, default_api: str) -> None:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="helix-custody", description="HelixID custody commands (KYA-OS story F-3)")
+    parser = argparse.ArgumentParser(prog="helix", description="HelixID custody commands: init, activate, custody take")
     default_api = os.environ.get("HELIX_API_URL") or os.environ.get("API_BASE_URL") or "http://localhost:3000"
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("init", help="self-custody onboarding: generate the agent key here, register only its public half, write did.json and card.json")
@@ -863,8 +923,8 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument("--env-var", default=DEFAULT_SIGNING_KEY_ENV_VAR, help="variable name signing-key.env sets")
     init.add_argument("--json", action="store_true", help="print the result as JSON")
     act = sub.add_parser("activate", help="own hosting: check the published documents resolve from your domain, then activate the agent")
-    act.add_argument("--token", required=True, help="the enrollment token helix-custody init used")
-    act.add_argument("--out", required=True, help="the directory helix-custody init wrote")
+    act.add_argument("--token", required=True, help="the enrollment token helix init used")
+    act.add_argument("--out", required=True, help="the directory helix init wrote")
     act.add_argument("--api-url", default=default_api, help="Helix API base URL")
     act.add_argument("--json", action="store_true", help="print the result as JSON")
     custody = sub.add_parser("custody", help="custody commands")
@@ -875,7 +935,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None, out: Optional[TextIO] = None, err: Optional[TextIO] = None) -> int:
-    """``helix-custody init|activate|custody take``: what helix-sdk-js's
+    """``helix init|activate|custody take``: what helix-sdk-js's
     ``helix init|activate|custody take`` do and print. Exit 0 when the
     command ran (an agent still waiting for its documents included), 1 with
     the error on stderr when it failed."""

@@ -26,7 +26,17 @@ from __future__ import annotations
 
 from ..crypto.jcs import CanonicalJsonError, canonicalize, hash_json
 from ..errors import AuditEventInvalidError, AuditEvidenceError
-from .delivery import AUDIT_DELIVERY_MODES, AuditDeliveryConfigError, AuditDeliverySink, AuditFlushResult, create_audit_delivery
+from .delivery import (
+    AUDIT_DELIVERY_MODES,
+    AUDIT_WARNING_INTERVAL_MS,
+    DEFAULT_AUDIT_DELIVERY,
+    AuditDeliveryConfigError,
+    AuditDeliverySink,
+    AuditFlushResult,
+    audit_failure_reason,
+    audit_failure_warner,
+    create_audit_delivery,
+)
 from .digest import (
     audit_digest,
     audit_event_digest,
@@ -123,6 +133,8 @@ from .types import (
 
 __all__ = [
     "AUDIT_DELIVERY_MODES",
+    "AUDIT_WARNING_INTERVAL_MS",
+    "DEFAULT_AUDIT_DELIVERY",
     "AuditDeliveryConfigError",
     "AuditDeliveryError",
     "AuditDeliverySink",
@@ -138,6 +150,8 @@ __all__ = [
     "assert_entry_binds_submission",
     "audit_outbox_item_key",
     "audit_submission_wire",
+    "audit_failure_reason",
+    "audit_failure_warner",
     "create_audit_delivery",
     "evaluate_audit_outbox_provider_contract",
     "same_audit_submission",
