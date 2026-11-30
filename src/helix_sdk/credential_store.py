@@ -4,15 +4,15 @@
 # You may obtain a copy of the License at
 #    http://www.apache.org/licenses/LICENSE-2.0
 """
-KYA-OS story F-1 (credential split): what an agent's SDK holds and sends.
+What an agent's SDK holds and sends, for the agent ``agent_did``. There is
+no agent identity credential (Harish, 2026-11-30): an agent is its DID, its
+base visas and its service visas.
 
-* the identity credential Helix issued (no scopes);
-* one capability attestation per scope, owner-signed through
-  :meth:`CredentialStore.sign_attestations` or Helix-signed at onboarding;
+* one capability attestation per scope (a base visa), signed by the agent's
+  account (or by the owner through :meth:`CredentialStore.sign_attestations`);
   they resolve from the Entity Card, so they are stored but not carried;
-* delegation hops (SPEC.md section 6.10), of which :meth:`present_chain`
-  returns the agent's chain root to leaf beside the identity: what a request
-  carries.
+* delegation links (SPEC.md section 6.10), of which :meth:`present_chain`
+  returns the agent's chain root to leaf: what a request carries.
 
 Self-custody invariant (stories rule 7): nothing here talks to an API, and
 signing goes through a Signer that keeps the key wherever it lives.
@@ -28,7 +28,6 @@ from .credentials import (
     CAPABILITY_ATTESTATION_TYPE,
     DELEGATION_CREDENTIAL_TYPE,
     HELIX_CONTEXT,
-    IDENTITY_CREDENTIAL_TYPE,
     VC_V2_CONTEXT,
     _iso_now,
     _require_capability,
@@ -100,15 +99,15 @@ class DelegationHop(StoredCredential):
 
 
 class CredentialStoreData(TypedDict):
-    identity: Optional[StoredCredential]
+    agentDid: Optional[str]
+    """The agent the store is for; default the subject of its attestations."""
     attestations: List[StoredCredential]
     hops: List[StoredCredential]
 
 
 class PresentedChain(TypedDict):
-    """What a request carries (story F-1 point 7): the identity, then the hops root to leaf."""
+    """What a request carries: the links root to leaf."""
 
-    identity: StoredCredential
     hops: List[StoredCredential]
 
 
@@ -123,12 +122,16 @@ class SignAttestationsOptions(_SignAttestationsRequired, total=False):
     mapping a caller can build once and pass with ``**options``."""
 
     subject_did: str
-    """The agent the attestations are about; default the stored identity's subject."""
+    """The agent the attestations are about; default the store's agent."""
     valid_from: str
     ids: Sequence[str]
     """Each attestation's ``id``, in order; default ``urn:uuid:`` values."""
     created: str
     """The proof's ``created``; default now."""
+    max_delegation_depth: int
+    """The agent's delegation depth limit (0 to 5), written into every base
+    visa as ``maxDelegationDepth``. Helix keeps an owner-signed one only when
+    it equals the limit it holds for the agent."""
 
 
 def sign_attestation_document(document: Mapping[str, Any], signer: CredentialSigner, created: str) -> Dict[str, Any]:
@@ -144,8 +147,6 @@ def _kind_of(credential: Mapping[str, Any]) -> Optional[str]:
     types = credential.get("type")
     if not isinstance(types, list):
         return None
-    if IDENTITY_CREDENTIAL_TYPE in types:
-        return "identity"
     if CAPABILITY_ATTESTATION_TYPE in types:
         return "attestation"
     if DELEGATION_CREDENTIAL_TYPE in types:
@@ -154,15 +155,15 @@ def _kind_of(credential: Mapping[str, Any]) -> Optional[str]:
 
 
 class CredentialStore:
-    """Identity, capability attestations and delegation hops, kept apart."""
+    """The agent's capability attestations and delegation links, kept apart."""
 
     def __init__(
         self,
-        identity: Optional[Mapping[str, Any]] = None,
+        agent_did: Optional[str] = None,
         attestations: Optional[Sequence[Mapping[str, Any]]] = None,
         hops: Optional[Sequence[Mapping[str, Any]]] = None,
     ) -> None:
-        self._identity: Optional[Credential] = dict(identity) if identity is not None else None
+        self._agent_did: Optional[str] = agent_did
         self._attestations: List[Credential] = [dict(a) for a in attestations or []]
         self._hops: List[Credential] = [dict(h) for h in hops or []]
 
@@ -170,25 +171,22 @@ class CredentialStore:
 
     @classmethod
     def from_onboarding(cls, response: Mapping[str, Any]) -> "CredentialStore":
-        """The store ``POST /v1/agents`` leaves an agent with."""
-        return cls(response["identity"], response.get("attestations") or [])
+        """The store ``POST /v1/agents`` leaves an agent with: its DID
+        (``agentDid``) and its onboarding attestations (base visas)."""
+        return cls(response["agentDid"], response.get("attestations") or [])
 
     @classmethod
     def from_json(cls, data: Union[str, Mapping[str, Any]]) -> "CredentialStore":
         parsed = json.loads(data) if isinstance(data, str) else data
-        return cls(parsed.get("identity"), parsed.get("attestations") or [], parsed.get("hops") or [])
+        return cls(parsed.get("agentDid"), parsed.get("attestations") or [], parsed.get("hops") or [])
 
     def to_dict(self) -> CredentialStoreData:
-        return {"identity": self._identity, "attestations": list(self._attestations), "hops": list(self._hops)}
+        return {"agentDid": self.agent_did, "attestations": list(self._attestations), "hops": list(self._hops)}
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict())
 
     # -- reading ---------------------------------------------------------------
-
-    @property
-    def identity(self) -> Optional[Credential]:
-        return self._identity
 
     @property
     def attestations(self) -> List[Credential]:
@@ -200,10 +198,12 @@ class CredentialStore:
 
     @property
     def agent_did(self) -> Optional[str]:
-        if self._identity is None:
+        """The agent the store is for: the one given, else the subject of its first attestation."""
+        if self._agent_did is not None:
+            return self._agent_did
+        if not self._attestations:
             return None
-        subject = self._identity.get("credentialSubject") or {}
-        value = subject.get("id")
+        value = (self._attestations[0].get("credentialSubject") or {}).get("id")
         return value if isinstance(value, str) else None
 
     def attested_capabilities(self) -> List[str]:
@@ -217,20 +217,14 @@ class CredentialStore:
     # -- writing ---------------------------------------------------------------
 
     def add(self, credential: Mapping[str, Any]) -> "CredentialStore":
+        """Routes a credential by its type; refuses anything that is neither an
+        attestation nor a delegation link (an identity credential included)."""
         kind = _kind_of(credential)
-        if kind == "identity":
-            return self.set_identity(credential)
         if kind == "attestation":
             return self.add_attestation(credential)
         if kind == "hop":
             return self.add_hop(credential)
-        raise ValueError("credential is not an identity, a capability attestation or a delegation hop")
-
-    def set_identity(self, credential: Mapping[str, Any]) -> "CredentialStore":
-        if _kind_of(credential) != "identity":
-            raise ValueError("not an AgentIdentityCredential")
-        self._identity = dict(credential)
-        return self
+        raise ValueError("credential is neither a capability attestation nor a delegation link")
 
     def add_attestation(self, credential: Mapping[str, Any]) -> "CredentialStore":
         if _kind_of(credential) != "attestation":
@@ -265,10 +259,14 @@ class CredentialStore:
     # -- presenting ------------------------------------------------------------
 
     def present_chain(self, invocation_target: Optional[str] = None) -> PresentedChain:
-        """The identity plus the hops delegating to the agent, root to leaf."""
-        if self._identity is None:
-            raise ValueError("no identity credential stored")
+        """The links delegating to the agent, root to leaf, following each
+        link's ``parentCapability`` up to the root (whose parent is the resource
+        itself). With several chains ending at the agent, ``invocation_target``
+        picks one; otherwise the most recently added wins. Raises when the store
+        does not know its agent or the chain does not link up."""
         agent_did = self.agent_did
+        if agent_did is None:
+            raise ValueError("the store names no agent (agentDid)")
         leaves = [
             hop
             for hop in self._hops
@@ -276,7 +274,7 @@ class CredentialStore:
             and (invocation_target is None or hop["credentialSubject"].get("invocationTarget") == invocation_target)
         ]
         if not leaves:
-            return {"identity": self._identity, "hops": []}
+            return {"hops": []}
         leaf = leaves[-1]
         by_capability = {hop["credentialSubject"]["id"]: hop for hop in self._hops}
         chain: List[Credential] = [leaf]
@@ -289,7 +287,7 @@ class CredentialStore:
                 raise ValueError("delegation chain does not terminate at a root")
             chain.insert(0, parent)
             current = parent
-        return {"identity": self._identity, "hops": chain}
+        return {"hops": chain}
 
     # -- the owner path --------------------------------------------------------
 
@@ -304,16 +302,25 @@ class CredentialStore:
         valid_from: Optional[str] = None,
         ids: Optional[Sequence[str]] = None,
         created: Optional[str] = None,
+        max_delegation_depth: Optional[int] = None,
     ) -> List[Credential]:
-        """One owner-signed ``CapabilityAttestationCredential`` per capability, stored and returned. Nothing is sent."""
+        """One owner-signed ``CapabilityAttestationCredential`` per capability, stored and returned. Nothing is sent.
+        ``max_delegation_depth`` (0 to 5), when given, goes into each one's subject."""
         subject = subject_did or self.agent_did
         if subject is None:
-            raise ValueError("subject_did is required when no identity is stored")
+            raise ValueError("subject_did is required when the store names no agent")
+        # A bool is an int in Python; JS would refuse true, so this does too.
+        depth = max_delegation_depth
+        if depth is not None and (isinstance(depth, bool) or not isinstance(depth, int) or not 0 <= depth <= 5):
+            raise ValueError("max_delegation_depth must be a whole number from 0 to 5")
         if len(status_entries) != len(capabilities):
             raise ValueError("one status entry per capability is required")
         signed: List[Credential] = []
         for index, capability in enumerate(capabilities):
             _require_capability(capability)
+            credential_subject: Dict[str, Any] = {"id": subject, "capability": capability}
+            if depth is not None:
+                credential_subject["maxDelegationDepth"] = depth
             document: Dict[str, Any] = {
                 "@context": [VC_V2_CONTEXT, HELIX_CONTEXT],
                 "id": ids[index] if ids is not None else f"urn:uuid:{uuid.uuid4()}",
@@ -321,7 +328,7 @@ class CredentialStore:
                 "issuer": signer.did,
                 "validFrom": valid_from or _iso_now(),
                 "validUntil": valid_until,
-                "credentialSubject": {"id": subject, "capability": capability},
+                "credentialSubject": credential_subject,
                 "credentialStatus": dict(status_entries[index]),
             }
             attestation = sign_attestation_document(document, signer, created or _iso_now())
