@@ -23,7 +23,7 @@ from helix_mcp_middleware.resume_token_store import ResumeTokenRecord  # noqa: E
 from helix_sdk.crypto.jws import EnvSigner  # noqa: E402
 from helix_sdk.keys import generate_key_pair  # noqa: E402
 from mcp_order_management import __main__ as sample  # noqa: E402
-from mcp_order_management.consent_env import ConsentSettings, consent_from_settings, describe_consent, read_consent_settings  # noqa: E402
+from mcp_order_management.consent_env import ConsentSettings, consent_from_settings, describe_consent, read_consent_settings, require_consent_for  # noqa: E402
 
 SERVICE = "did:web:shop.example:services:aa"
 AGENT = "did:web:helix.example:agents:bb"
@@ -105,3 +105,13 @@ def test_the_sample_builds_the_layer_from_the_environment() -> None:
         sample.needs_authorization_from_env({"KYAOS_CONSENT_USER": "u"}, SERVICE, False, None)
     with pytest.raises(SystemExit):
         sample.needs_authorization_from_env({"KYAOS_RESUME_TTL_SECONDS": "5"}, SERVICE, False, None)
+
+
+def test_with_consent_on_every_tool_needs_the_users_consent() -> None:
+    assert require_consent_for(None, ["lookup_order", "cancel_order"]) == {
+        "lookup_order": {"require_delegation": True},
+        "cancel_order": {"require_delegation": True},
+    }
+    assert require_consent_for({"lookup_order": {"minimum_level": "L2"}}, ["lookup_order"]) == {
+        "lookup_order": {"minimum_level": "L2", "require_delegation": True}
+    }

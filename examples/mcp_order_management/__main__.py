@@ -182,7 +182,7 @@ from .app import create_order_app
 from .downstream import FORWARD_TOOL, DownstreamOptions
 from .levels import LEVEL_VARIABLES, describe_level_settings, read_level_settings
 from .demo_authorizer import demo_retry_authorizer
-from .consent_env import consent_from_settings, describe_consent, read_consent_settings
+from .consent_env import consent_from_settings, describe_consent, read_consent_settings, require_consent_for
 from .orders import TOOL_SCOPES
 
 L3C_SETTINGS = (
@@ -767,6 +767,13 @@ def main() -> None:
         except ValueError as error:
             fail(str(error))
         auth = replace(auth, **levels)
+        # With Helix consent on, every tool needs the user's consent (its own base visas do not cover it).
+        try:
+            consent_on = read_consent_settings(env) is not None
+        except ValueError:
+            consent_on = False  # reported where the consent layer is built
+        if consent_on:
+            auth = replace(auth, tools=require_consent_for(auth.tools, TOOL_SCOPES))
         # Story L3-D: downstream calls forwarding an agent's delegation, verified by the same verifier.
         setting = (env.get("KYAOS_FORWARDERS") or "").strip().lower()
         forwarders = [] if setting == "none" else "*" if setting == "*" else did_list(env, "KYAOS_FORWARDERS")
@@ -837,7 +844,7 @@ def main() -> None:
     print(f"  Identity:    {identity.public_origin + path + '/{did,card}.json' if identity else 'off (set PUBLIC_ORIGIN)'}")
     consent_settings = read_consent_settings(env)
     if consent_settings is not None:
-        print(f"  Consent:     needs_authorization challenges to Helix's consent page (story L3-H): {describe_consent(consent_settings)}; retries verified by the local verifier")
+        print(f"  Consent:     needs_authorization challenges to Helix's consent page (story L3-H): {describe_consent(consent_settings)}; every tool needs the user's consent; retries verified by the local verifier")
     elif auth.needs_authorization is not None:
         store = "in redis (KYAOS_REDIS_URL)" if read_nonce_store_config(env).kind == "redis" else "in memory"
         retries = "checked structurally (DEMO_MODE, no signature verification)" if demo else "refused until a verifier is wired in"

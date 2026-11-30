@@ -89,4 +89,14 @@ def describe_consent(settings: Optional[ConsentSettings]) -> str:
     return f"Helix {settings.helix_url}, window {settings.window_seconds} s{user}"
 
 
-__all__ = ["CONSENT_VARIABLES", "ConsentSettings", "consent_from_settings", "describe_consent", "read_consent_settings", "ChallengeInput"]
+def require_consent_for(tools: Optional[Mapping[str, Any]], tool_names: Any) -> dict:
+    """With Helix consent on, every tool needs the user's consent: the agent's own base visas do not cover it,
+    only a grant from a consent (or a chain it starts) does. Without this, an agent holding the scope calls on
+    its own authority and the consent page is never shown. Other per-tool settings stay."""
+    result = {name: dict(setting) for name, setting in (tools or {}).items()}
+    for tool in tool_names:
+        result[tool] = {**result.get(tool, {}), "require_delegation": True}
+    return result
+
+
+__all__ = ["CONSENT_VARIABLES", "ConsentSettings", "consent_from_settings", "describe_consent", "read_consent_settings", "require_consent_for", "ChallengeInput"]
