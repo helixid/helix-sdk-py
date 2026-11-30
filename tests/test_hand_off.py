@@ -17,7 +17,7 @@ from helix_sdk import kyaos
 from helix_sdk.credentials import build_delegation_hop, evaluate_delegation_chain, verify_data_integrity
 from helix_sdk.crypto.jws import EnvSigner, read_jws_header, verify_jws_by_kid
 from helix_sdk.custody import HelixCustodialSigner
-from helix_sdk.hand_off import LINK_COPY_REQUEST_TYP, STATUS_ENTRY_REQUEST_TYP, HandOffError, hand_off
+from helix_sdk.hand_off import LINK_COPY_REQUEST_TYP, STATUS_ENTRY_REQUEST_TYP, HandOffError, card_depth_limit, hand_off
 from helix_sdk.keys import generate_key_pair, public_key_to_multibase
 from helix_sdk.verifier.resolve import did_key_document
 
@@ -85,6 +85,21 @@ class FakeHelix:
         return self._answer("PUT", url, json)
 
 
+def card_of(did: str, *limits: Optional[int]) -> Dict[str, Any]:
+    """A card whose base visas name ``limits`` for ``did``; one capability each."""
+    return {
+        "id": did,
+        "capabilities": [
+            {"name": f"scope:{index}", "attestations": [{"vc": {"credentialSubject": {"id": did, "capability": f"scope:{index}", **({} if limit is None else {"maxDelegationDepth": limit})}}}]}
+            for index, limit in enumerate(limits)
+        ],
+    }
+
+
+def depth_ok(did: str) -> Dict[str, Any]:
+    return card_of(did, 3)
+
+
 def claims(jws: str) -> Dict[str, Any]:
     part = jws.split(".")[1]
     return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
@@ -104,7 +119,7 @@ def test_kyaos_exposes_the_hand_off() -> None:
 
 def test_starts_a_hand_off_of_its_own_entry_link_its_own_list_then_the_copy() -> None:
     helix = FakeHelix()
-    handed = hand_off(f"{HELIX}/", AGENT, RECEIVER, ["orders:read"], service_did=SERVICE, http=helix, now=NOW)
+    handed = hand_off(f"{HELIX}/", AGENT, RECEIVER, ["orders:read"], service_did=SERVICE, resolve_card=depth_ok, http=helix, now=NOW)
     link, chain = handed["link"], handed["chain"]
     assert routes(helix) == [
         "POST /v1/status-list/entries",
@@ -144,7 +159,7 @@ def test_passes_on_a_chain_it_holds_under_its_last_link_on_behalf_of_whoever_sta
         on_behalf_of=user.did, issuer_type="user",
     )
     helix = FakeHelix()
-    handed = hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], chain=[grant], sign_own_list=False, caveats=[{"type": "MaxAmount", "limit": "10", "currency": "EUR"}], http=helix)
+    handed = hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], chain=[grant], sign_own_list=False, caveats=[{"type": "MaxAmount", "limit": "10", "currency": "EUR"}], resolve_card=depth_ok, http=helix)
     link, chain = handed["link"], handed["chain"]
     assert [call["method"] for call in helix.seen] == ["POST", "POST"]
     subject = link["credentialSubject"]
@@ -167,7 +182,7 @@ def test_an_agent_whose_key_helix_holds_does_not_sign_its_own_list() -> None:
         on_behalf_of=user.did, issuer_type="user",
     )
     helix = FakeHelix()
-    handed = hand_off(HELIX, custodial, RECEIVER, ["orders:read"], chain=[grant], http=helix, now=NOW)
+    handed = hand_off(HELIX, custodial, RECEIVER, ["orders:read"], chain=[grant], resolve_card=depth_ok, http=helix, now=NOW)
     assert routes(helix) == ["POST /v1/status-list/entries", "POST /v1/status-list/links"]
     assert verify_data_integrity(handed["link"], did_key_document).ok
 
@@ -186,20 +201,20 @@ class _ProxyClient:
 def test_refuses_what_it_cannot_sign_and_names_the_step_helix_refused() -> None:
     helix = FakeHelix()
     with pytest.raises(ValueError, match="service_did is required"):
-        hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], http=helix)
+        hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], resolve_card=depth_ok, http=helix)
     foreign = {"credentialSubject": {"invoker": "did:web:someone:else", "id": "urn:zcap:1", "invocationTarget": SERVICE}}
     with pytest.raises(ValueError, match="was given to did:web:someone:else"):
-        hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], chain=[foreign], http=helix)
+        hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], chain=[foreign], resolve_card=depth_ok, http=helix)
     assert helix.seen == []
     for route, step in [("POST /v1/status-list/entries", "entry"), ("PUT /v1/status-list/list-agent", "list"), ("POST /v1/status-list/links", "copy")]:
         refusing = FakeHelix({route: lambda: Response(403, {"error": {"code": "REVOCATION_FORBIDDEN", "message": "not an agent here"}})})
         with pytest.raises(HandOffError) as error:
-            hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], service_did=SERVICE, http=refusing)
+            hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], service_did=SERVICE, resolve_card=depth_ok, http=refusing)
         assert error.value.step == step and error.value.status == 403
         assert "REVOCATION_FORBIDDEN not an agent here" in str(error.value)
     bare = FakeHelix({"POST /v1/status-list/links": lambda: Response(500, None)})
     with pytest.raises(HandOffError, match=r": 500$") as error:
-        hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], service_did=SERVICE, http=bare)
+        hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], service_did=SERVICE, resolve_card=depth_ok, http=bare)
     assert error.value.step == "copy" and str(error.value) == "Helix refused POST /v1/status-list/links: 500"
 
     class Down:
@@ -207,12 +222,12 @@ def test_refuses_what_it_cannot_sign_and_names_the_step_helix_refused() -> None:
             raise ConnectionError("fetch failed")
 
     with pytest.raises(HandOffError) as error:
-        hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], service_did=SERVICE, http=Down())
+        hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], service_did=SERVICE, resolve_card=depth_ok, http=Down())
     assert error.value.step == "entry" and error.value.status is None and str(error.value) == "Helix could not be reached: fetch failed"
     # An input the link schema refuses is never sent.
     quiet = FakeHelix()
     with pytest.raises(ValueError, match="invoker must be a DID"):
-        hand_off(HELIX, AGENT, "receiver", ["orders:read"], service_did=SERVICE, http=quiet)
+        hand_off(HELIX, AGENT, "receiver", ["orders:read"], service_did=SERVICE, resolve_card=depth_ok, http=quiet)
     assert [call["url"] for call in quiet.seen] == [f"{HELIX}/v1/status-list/entries"]
 
 
@@ -222,5 +237,89 @@ def test_default_http_is_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     helix = FakeHelix()
     for method in ("get", "post", "put"):
         monkeypatch.setattr(requests, method, getattr(helix, method))
-    handed = hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], service_did=SERVICE)
+    handed = hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], service_did=SERVICE, resolve_card=depth_ok)
     assert len(helix.seen) == 4 and handed["chain"] == [handed["link"]]
+
+
+def test_checks_the_delegation_depth_limits_before_asking_or_signing_anything() -> None:
+    user = did_key_signer()
+    starter = did_key_signer()
+    grant = build_delegation_hop(
+        user, starter.did, SERVICE, SERVICE, ["orders:read"], "2026-12-01T00:00:00Z",
+        {"type": "BitstringStatusListEntry", "statusPurpose": "revocation", "statusListIndex": "1", "statusListCredential": f"{HELIX}/v1/status-list/user"},
+        on_behalf_of=user.did, issuer_type="user",
+    )
+    passed = build_delegation_hop(
+        starter, AGENT.did, grant["id"], SERVICE, ["orders:read"], "2026-12-01T00:00:00Z",
+        {"type": "BitstringStatusListEntry", "statusPurpose": "revocation", "statusListIndex": "2", "statusListCredential": f"{HELIX}/v1/status-list/starter"},
+        on_behalf_of=user.did, issuer_type="agent",
+    )
+
+    def refused(cards: Dict[str, Any], chain: Optional[List[Dict[str, Any]]] = None, helix: Optional[FakeHelix] = None) -> HandOffError:
+        where: Dict[str, Any] = {"service_did": SERVICE} if chain is None else {"chain": chain}
+        with pytest.raises(HandOffError) as error:
+            hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], http=helix or FakeHelix(), resolve_card=cards.get, **where)
+        return error.value
+
+    # The smallest base visa wins: limits 2 and 0 make 0, and a hand-off needs one link below the agent.
+    quiet = FakeHelix()
+    too_deep = refused({AGENT.did: card_of(AGENT.did, 2, 0)}, helix=quiet)
+    assert (too_deep.step, str(too_deep)) == ("depth", f"{AGENT.did} allows 0 link(s) below it; this link would put 1 below it")
+    assert quiet.seen == []
+    unnamed = refused({AGENT.did: card_of(AGENT.did, None)})
+    assert unnamed.step == "depth" and "names no delegation depth limit" in str(unnamed)
+    assert refused({}).step == "depth"
+    # Passing on a chain: the agent that signed the earlier link must allow one more below it, as must this one.
+    assert str(refused({AGENT.did: card_of(AGENT.did, 3), starter.did: card_of(starter.did, 1)}, [grant, passed])) == f"{starter.did} allows 1 link(s) below it; this link would put 2 below it"
+    helix = FakeHelix()
+    handed = hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], chain=[grant, passed], http=helix, resolve_card={AGENT.did: card_of(AGENT.did, 1), starter.did: card_of(starter.did, 2)}.get)
+    assert [hop["id"] for hop in handed["chain"][:2]] == [grant["id"], passed["id"]] and len(handed["chain"]) == 3
+
+    def card_host_down(did: str) -> Any:
+        raise RuntimeError("card host down")
+
+    with pytest.raises(HandOffError) as error:
+        hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], service_did=SERVICE, http=FakeHelix(), resolve_card=card_host_down)
+    assert (error.value.step, str(error.value)) == ("depth", f"the card of {AGENT.did} could not be read for its delegation depth limit: card host down")
+    # Left to the service when asked: nothing is read.
+    assert hand_off(HELIX, AGENT, RECEIVER, ["orders:read"], service_did=SERVICE, http=FakeHelix(), resolve_card=card_host_down, check_depth=False)["link"]
+
+
+def test_reads_the_card_the_agents_did_document_points_to_by_default() -> None:
+    did_web = "did:web:agents.example:planner"
+    signer = EnvSigner(did=did_web, env_var="K", env={"K": generate_key_pair().private_key})
+    document = {"id": did_web, "verificationMethod": [], "service": [{"id": "#kya-os-card", "type": "KyaOsEntityCard", "serviceEndpoint": "https://agents.example/planner/card.json"}]}
+
+    class WithDocuments(FakeHelix):
+        """Helix, plus the agent's DID document and card on its own host."""
+
+        def __init__(self, served: Dict[str, Response]) -> None:
+            super().__init__()
+            self.served = served
+
+        def get(self, url: str, timeout: float = 0) -> Response:
+            return self.served[url] if url in self.served else super().get(url, timeout)
+
+    did_json, card_json = "https://agents.example/planner/did.json", "https://agents.example/planner/card.json"
+    helix = WithDocuments({did_json: Response(200, document), card_json: Response(200, card_of(did_web, 0))})
+    with pytest.raises(HandOffError) as error:
+        hand_off(HELIX, signer, RECEIVER, ["orders:read"], service_did=SERVICE, http=helix)
+    assert (error.value.step, str(error.value)) == ("depth", f"{did_web} allows 0 link(s) below it; this link would put 1 below it")
+    assert [call["url"] for call in helix.seen] == []
+    no_card = WithDocuments({did_json: Response(200, {"id": did_web, "verificationMethod": []})})
+    with pytest.raises(HandOffError, match="names no delegation depth limit"):
+        hand_off(HELIX, signer, RECEIVER, ["orders:read"], service_did=SERVICE, http=no_card)
+    card_gone = WithDocuments({did_json: Response(200, document), card_json: Response(404, {})})
+    with pytest.raises(HandOffError) as error:
+        hand_off(HELIX, signer, RECEIVER, ["orders:read"], service_did=SERVICE, http=card_gone)
+    assert error.value.step == "depth"
+
+
+def test_card_depth_limit_reads_only_the_agents_own_whole_number_limits() -> None:
+    did = AGENT.did
+    assert card_depth_limit(card_of(did, 4, 2, None), did) == 2
+    assert card_depth_limit(card_of(did, 2.0), did) == 2
+    assert card_depth_limit(card_of("did:key:someone-else", 1), did) is None
+    assert card_depth_limit(card_of(did, True, "3", 1.5), did) is None  # type: ignore[arg-type]
+    assert card_depth_limit(None, did) is None
+    assert card_depth_limit({"capabilities": [None, {"attestations": [None, {"vc": None}, {"vc": {"credentialSubject": None}}]}]}, did) is None

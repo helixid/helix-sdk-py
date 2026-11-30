@@ -39,6 +39,21 @@ class CapabilityCheck:
     unverified: List[str] = field(default_factory=list)
     fresh: bool = True
     refusals: Dict[str, str] = field(default_factory=dict)
+    #: The agent's delegation depth limit: the smallest ``maxDelegationDepth`` among the base visas
+    #: (attestations) that verified; None when none of them names one.
+    max_delegation_depth: Optional[int] = None
+
+
+def whole_number(value: Any) -> Optional[int]:
+    """``value`` as an int when it is a whole number (``2`` or ``2.0``, as JSON may carry it), else None.
+    A bool is not a number here."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
 
 
 def capability_name(capability: Any) -> str:
@@ -105,6 +120,7 @@ def check_capabilities(
 ) -> CapabilityCheck:
     """Verified (at least one attestation holds) versus unverified capabilities of a card, with freshness."""
     check = CapabilityCheck()
+    limits: List[int] = []
     for capability in capabilities:
         if isinstance(capability, str):
             check.unverified.append(capability)
@@ -128,7 +144,11 @@ def check_capabilities(
             if verdict.ok:
                 holds = True
                 check.fresh = check.fresh and bool(verdict.details.get("fresh", True))
+                limit = whole_number(attestation["vc"]["credentialSubject"].get("maxDelegationDepth"))
+                if limit is not None and limit >= 0:
+                    limits.append(limit)
                 break
             check.refusals.setdefault(capability["name"], verdict.reason or "")
         (check.verified if holds else check.unverified).append(capability["name"])
+    check.max_delegation_depth = min(limits) if limits else None
     return check

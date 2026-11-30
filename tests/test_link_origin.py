@@ -4,8 +4,9 @@
 # You may obtain a copy of the License at
 #    http://www.apache.org/licenses/LICENSE-2.0
 """Who a chain acts on behalf of (Harish, 2026-11-28): each link's onBehalfOf
-and issuerType, the first link's issuer against what it says it is, and the
-starting-agent check of a hand-off. The same cases as helix-sdk-js's
+and issuerType, the first link's issuer against what it says it is, the
+starting-agent check of a hand-off, and the delegation depth limit in base
+visas (Harish, 2026-11-30). The same cases as helix-sdk-js's
 tests/unit/kyaos/verifier/link-origin.test.ts. Chains are signed here with the
 shared fixture keys, so the proof, request and cards are the fixture's own."""
 
@@ -47,8 +48,9 @@ def link(issuer: str, **arguments: Any) -> Dict[str, Any]:
     return kyaos.build_delegation_hop(fixture_signer(ENV, issuer), **{**defaults, **arguments})
 
 
-def card_for(name: str, capabilities: List[str], **extra: Any) -> Dict[str, Any]:
-    """The fixture's agent card, re-made for another DID with capabilities the Helix fixture issuer attests."""
+def card_for(name: str, capabilities: List[str], depth: Optional[int] = 3, **extra: Any) -> Dict[str, Any]:
+    """The fixture's agent card, re-made for another DID with capabilities the Helix fixture issuer attests. Each
+    base visa names a delegation depth limit of ``depth`` plus its index (none when ``depth`` is None)."""
     template = {key: value for key, value in ENV["cards"]["attested"].items() if key != "responsibleParty"}
     vc = {key: value for key, value in template["capabilities"][0]["attestations"][0]["vc"].items() if key != "proof"}
     attested = [
@@ -57,7 +59,11 @@ def card_for(name: str, capabilities: List[str], **extra: Any) -> Dict[str, Any]
             "attestations": [
                 {
                     "vc": sign_data_integrity(
-                        {**vc, "id": f"urn:uuid:00000000-0000-4000-8000-0000000f9{index}01", "credentialSubject": {"id": did(name), "capability": capability}},
+                        {
+                            **vc,
+                            "id": f"urn:uuid:00000000-0000-4000-8000-0000000f9{index}01",
+                            "credentialSubject": {"id": did(name), "capability": capability, **({} if depth is None else {"maxDelegationDepth": depth + index})},
+                        },
                         fixture_signer(ENV, "helix"),
                         "2026-05-01T00:00:00Z",
                     )
@@ -157,7 +163,7 @@ class TestAChainAUserStarted:
         return [root, leaf]
 
     def test_verifies_when_the_first_links_issuer_publishes_no_card_and_says_who_the_chain_is_for(self) -> None:
-        cards = {did("agent"): ENV["cards"]["attested"]}
+        cards = {did("agent"): ENV["cards"]["attested"], did("parent"): card_for("parent", ["read:orders"])}
         result = run(self.chain(), cards)
         assert (result.ok, result.level, result.effective_scopes) == (True, "L3", ["read:orders", "write:orders"])
         summary = result.chain_summary
@@ -187,14 +193,74 @@ class TestAChainAUserStarted:
 
         down = run(links, {}, resolve_card=card_host_down)
         assert (down.reasons, down.messages[0]) == ([ReasonCodes.CARD_UNRESOLVABLE], f"the card of the first link's issuer {did('owner')} could not be read: card host down")
-        # With no card seam a did:key is taken as the user it says it is; an agent's card cannot be read at all.
+        # With no card seam a did:key is taken as the user it says it is, but no agent's card can be read: not even
+        # that of the agent which signed the second link, whose delegation depth limit the service must see.
         no_seam = run(links, {}, card=BASE["input"]["card"], resolve_card=None)
-        assert (no_seam.ok, no_seam.reasons) == (True, [])
+        assert (no_seam.ok, no_seam.reasons, no_seam.messages[0]) == (False, [ReasonCodes.CARD_UNRESOLVABLE], f"no resolve_card seam: whether hop 1's issuer {did('parent')} is an agent cannot be read")
         started = link("parent", **hand_off_input(["read:orders"]))
         own_card = {key: value for key, value in ENV["cards"]["attested"].items() if key != "responsibleParty"}
         no_seam_agent = run([started], {}, card=own_card, resolve_card=None)
         # The seam is named as Python names it (resolve_card), like every other seam message of this verifier.
         assert (no_seam_agent.reasons, no_seam_agent.messages[0]) == ([ReasonCodes.CARD_UNRESOLVABLE], f"no resolve_card seam: whether the first link's issuer {did('parent')} is an agent cannot be read")
+
+
+class TestTheDelegationDepthLimitInBaseVisas:
+    """Each agent that signed a link allows only so many links below it: the smallest limit among its base visas."""
+
+    def parent_grant(self) -> Dict[str, Any]:
+        return link("owner", invoker=did("parent"), allowed_action=["read:orders"], valid_until="2027-01-01T00:00:00Z", on_behalf_of=did("owner"), issuer_type="user")
+
+    def under(self, root: Mapping[str, Any]) -> Dict[str, Any]:
+        return link("parent", invoker=did("agent"), parent_capability=root["id"], allowed_action=["read:orders"], on_behalf_of=did("owner"), issuer_type="agent")
+
+    def hand_off(self) -> Dict[str, Any]:
+        return link("parent", **hand_off_input(["read:orders"]))
+
+    def caller_card(self) -> Dict[str, Any]:
+        return {key: value for key, value in ENV["cards"]["attested"].items() if key != "responsibleParty"}
+
+    def test_takes_the_smallest_limit_among_the_agents_base_visas_and_refuses_links_beyond_it(self) -> None:
+        root = self.parent_grant()
+        # Base visas of 0 and 1: the smallest, 0, is the limit, and the agent signed a link with one below it.
+        strict = run([root, self.under(root)], {did("agent"): self.caller_card(), did("parent"): card_for("parent", ["read:orders", "write:orders"], 0)})
+        assert (strict.ok, strict.reasons, strict.messages[0]) == (False, [ReasonCodes.DELEGATION_DEPTH_EXCEEDED], f"{did('parent')} allows 0 link(s) below it; hop 1 puts 1 below it")
+        assert run([root, self.under(root)], {did("agent"): self.caller_card(), did("parent"): card_for("parent", ["read:orders"], 1)}).ok
+        # A hand-off counts its first link too: an agent with a limit of 0 cannot start one.
+        zero = run([self.hand_off()], {did("agent"): self.caller_card(), did("parent"): card_for("parent", ["read:orders"], 0)})
+        assert (zero.reasons, zero.messages[0]) == ([ReasonCodes.DELEGATION_DEPTH_EXCEEDED], f"{did('parent')} allows 0 link(s) below it; hop 0 puts 1 below it")
+        assert run([self.hand_off()], {did("agent"): self.caller_card(), did("parent"): card_for("parent", ["read:orders"], 1)}).ok
+
+    def test_refuses_an_agent_that_signed_a_link_and_names_no_limit_or_whose_card_cannot_be_read(self) -> None:
+        root = self.parent_grant()
+        none = run([root, self.under(root)], {did("agent"): self.caller_card(), did("parent"): card_for("parent", ["read:orders"], None)})
+        assert (none.reasons, none.messages[0]) == ([ReasonCodes.DELEGATION_DEPTH_UNKNOWN], f"{did('parent')}, which signed hop 1, names no delegation depth limit in its base visas")
+        start_none = run([self.hand_off()], {did("agent"): self.caller_card(), did("parent"): card_for("parent", ["read:orders"], None)})
+        assert start_none.reasons == [ReasonCodes.DELEGATION_DEPTH_UNKNOWN]
+        missing = run([root, self.under(root)], {did("agent"): self.caller_card()})
+        assert (missing.reasons, missing.messages[0]) == ([ReasonCodes.LINK_ORIGIN_MISMATCH], f"hop 1 says an agent issued it, but {did('parent')} publishes no Entity Card")
+
+        def card_host_down(subject: str) -> Any:
+            if subject == did("parent"):
+                raise RuntimeError("card host down")
+            return self.caller_card() if subject == did("agent") else None
+
+        down = run([root, self.under(root)], {}, resolve_card=card_host_down)
+        assert (down.reasons, down.messages[0]) == ([ReasonCodes.CARD_UNRESOLVABLE], f"the card of hop 1's issuer {did('parent')} could not be read: card host down")
+        service = run([root, self.under(root)], {did("agent"): self.caller_card(), did("parent"): card_for("parent", ["read:orders"], entityType="mcp")})
+        assert (service.reasons, service.messages[0]) == ([ReasonCodes.LINK_ORIGIN_MISMATCH], f"hop 1 says an agent issued it, but {did('parent')} is a mcp")
+        # A base visa whose own signature fails names no limit the service may trust.
+        forged = card_for("parent", ["read:orders"], 3)
+        forged["capabilities"][0]["attestations"][0]["vc"]["credentialSubject"]["maxDelegationDepth"] = 5
+        tampered = run([root, self.under(root)], {did("agent"): self.caller_card(), did("parent"): forged})
+        assert tampered.reasons == [ReasonCodes.DELEGATION_DEPTH_UNKNOWN]
+
+    def test_names_the_agent_that_signed_a_later_hop_in_its_card_refusals(self) -> None:
+        # The labels a refusal uses for an agent below the first link: its hop, not "the starting agent".
+        root = self.parent_grant()
+        malformed = run([root, self.under(root)], {did("agent"): self.caller_card(), did("parent"): {"id": did("parent")}})
+        assert malformed.reasons == [ReasonCodes.CARD_MALFORMED] and malformed.messages[0].startswith("the agent that signed hop 1's card: ")
+        foreign = run([root, self.under(root)], {did("agent"): self.caller_card(), did("parent"): card_for("stranger", ["read:orders"])})
+        assert (foreign.reasons, foreign.messages[0]) == ([ReasonCodes.CARD_SUBJECT_MISMATCH], f"the agent that signed hop 1's card is {did('stranger')}'s, not {did('parent')}'s")
 
 
 class TestAChainAnAgentStarted:

@@ -40,6 +40,7 @@ from helix_mcp_middleware.resolution_fetch import TransportResponse
 from mcp_revocation_helpers import ListIssuer, bitstring_list, well_known_did_url
 from mcp_proof_helpers import (
     NOW_MS,
+    card_for,
     fixture_signer,
     fixture_verifier_options,
     have_verifier_fixtures,
@@ -386,7 +387,8 @@ def test_by_default_refuses_a_chain_whose_links_do_not_say_who_they_act_for_and_
         return env["keys"][name]["did"]  # type: ignore[no-any-return]
 
     service, signer, chain = did("service"), fixture_signer(env, "agent"), valid_chain()
-    cards = {did("agent"): env["cards"]["attested"]}
+    # The agent that signs the second link shows its delegation depth limit in its base visas.
+    cards = {did("agent"): env["cards"]["attested"], did("parent"): card_for(env, did("parent"), ["read:orders"], None, 1)}
     fixture_root, fixture_leaf = chain
 
     def call(carried: Any) -> Dict[str, Any]:

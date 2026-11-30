@@ -8,6 +8,11 @@ An agent hands work to another agent: the Python twin of helix-sdk-js's
 ``kyaos.handOff``. The agent signs the link itself, with its own Signer; Helix
 signs nothing.
 
+0. It checks the delegation depth limits first (Harish, 2026-11-30): its own,
+   and that of every agent that signed a link of the chain it passes on, read
+   from their cards' base visas. A link that would go too deep is never
+   signed. The service checks again when the call arrives; that check is the
+   one that counts.
 1. The agent asks Helix for a revocation entry on its own list, in a request
    it signs (``helix-status-entry+jwt``).
 2. It signs the link: a first link of its own (a hand-off it starts), or a
@@ -26,11 +31,14 @@ from __future__ import annotations
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from .credentials import build_delegation_hop, first_link_input, sign_data_integrity
 from .crypto.jws import Signer, sign_jws
 from .custody import HelixCustodialSigner
+from .entity_card import card_endpoint_of
+from .verifier.attestation import whole_number
+from .verifier.resolve import create_did_resolver
 
 STATUS_ENTRY_REQUEST_TYP = "helix-status-entry+jwt"
 LINK_COPY_REQUEST_TYP = "helix-link-copy+jwt"
@@ -41,8 +49,9 @@ returning a response with ``status_code`` and ``json()``."""
 
 
 class HandOffError(Exception):
-    """A step of a hand-off that Helix refused or could not be reached for. ``step`` says which: ``entry``,
-    ``list`` or ``copy``; ``status`` is the HTTP status Helix answered with, or None when it did not answer."""
+    """A step of a hand-off that Helix refused or could not be reached for. ``step`` says which: ``depth`` (a
+    delegation depth limit the link would break, checked before anything is sent), ``entry``, ``list`` or ``copy``;
+    ``status`` is the HTTP status Helix answered with, or None when it did not answer."""
 
     def __init__(self, step: str, message: str, status: Optional[int] = None) -> None:
         super().__init__(message)
@@ -67,6 +76,61 @@ def _body(response: Any) -> Any:
         return response.json()
     except Exception:  # noqa: BLE001 - a body that is not JSON reads as none
         return None
+
+
+def card_depth_limit(card: Any, did: str) -> Optional[int]:
+    """An agent's delegation depth limit as its card shows it: the smallest ``maxDelegationDepth`` among its base
+    visas (attestations about it). None when none names one. The signatures are the service's to check; this is
+    the early warning."""
+    capabilities = card.get("capabilities") if isinstance(card, Mapping) else None
+    limits: List[int] = []
+    for capability in capabilities if isinstance(capabilities, list) else []:
+        attestations = capability.get("attestations") if isinstance(capability, Mapping) else None
+        for attestation in attestations if isinstance(attestations, list) else []:
+            vc = attestation.get("vc") if isinstance(attestation, Mapping) else None
+            subject = vc.get("credentialSubject") if isinstance(vc, Mapping) else None
+            if not isinstance(subject, Mapping) or subject.get("id") != did:
+                continue
+            limit = whole_number(subject.get("maxDelegationDepth"))
+            if limit is not None:
+                limits.append(limit)
+    return min(limits) if limits else None
+
+
+def _default_card_resolver(http: Http) -> Callable[[str], Any]:
+    """The card a DID's document points to, read over ``http``; None when it points to none or the card is not
+    served."""
+
+    def fetch_json(url: str) -> Any:
+        response = http.get(url, timeout=10)
+        return response.json() if response.status_code < 300 else None
+
+    resolve_did = create_did_resolver(fetch_json)
+
+    def resolve(did: str) -> Any:
+        endpoint = card_endpoint_of(resolve_did(did))
+        return None if endpoint is None else fetch_json(endpoint)
+
+    return resolve
+
+
+def _check_depth(chain: Sequence[Mapping[str, Any]], signer_did: str, resolve_card: Callable[[str], Any]) -> None:
+    """Raises HandOffError (``depth``) when the new link would put more links below an agent than its base visas
+    allow: the signer itself, and every agent that signed a link of ``chain``."""
+    # The issuer of each link that an agent signed, with how many links will sit below it once the new one is added.
+    total = len(chain) + 1
+    signers = [(link.get("issuer"), total - index) for index, link in enumerate(chain) if (link.get("credentialSubject") or {}).get("issuerType") == "agent"]
+    signers.append((signer_did, 1))
+    for did, below in signers:
+        try:
+            card = resolve_card(did)
+        except Exception as error:  # noqa: BLE001 - any failure to read the card stops the hand-off here
+            raise HandOffError("depth", f"the card of {did} could not be read for its delegation depth limit: {error}") from error
+        limit = card_depth_limit(card, did)
+        if limit is None:
+            raise HandOffError("depth", f"{did} names no delegation depth limit in its base visas: a service would refuse the chain")
+        if below > limit:
+            raise HandOffError("depth", f"{did} allows {limit} link(s) below it; this link would put {below} below it")
 
 
 class _Context:
@@ -112,6 +176,8 @@ def hand_off(
     caveats: Optional[Sequence[Mapping[str, Any]]] = None,
     sign_own_list: Optional[bool] = None,
     http: Optional[Http] = None,
+    resolve_card: Optional[Callable[[str], Any]] = None,
+    check_depth: bool = True,
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Signs a link to ``invoker`` and has Helix keep its copy: a hand-off of the agent's own when no ``chain`` is
@@ -124,11 +190,13 @@ def hand_off(
     required when the agent starts a hand-off (no ``chain``). ``valid_until`` (RFC 3339) defaults to the end of the
     parent link, or one hour for a hand-off of its own. ``sign_own_list``: whether the agent signs its own list
     after taking an entry; by default when it holds its own key (any Signer but ``HelixCustodialSigner``).
-    ``now`` is seconds since the epoch.
+    ``resolve_card(did)`` reads an agent's Entity Card for the depth check; by default the card its DID document
+    points to, over ``http``. ``check_depth=False`` leaves that check to the service. ``now`` is seconds since the
+    epoch.
 
     Returns ``{link, chain}``: the link the agent signed, and what the receiving agent carries (the chain passed
-    on with the new link last). Raises HandOffError naming the step Helix refused, or the link builder's
-    ValueError for an input the link schema refuses."""
+    on with the new link last). Raises HandOffError naming the step that failed (``depth`` before anything is
+    sent), or the link builder's ValueError for an input the link schema refuses."""
     context = _Context(helix_url.rstrip("/"), _http(http), signer, now if now is not None else time.time())
     held: List[Dict[str, Any]] = [dict(link) for link in (chain or [])]
     parent = held[-1] if held else None
@@ -137,6 +205,10 @@ def hand_off(
     parent_subject: Mapping[str, Any] = (parent or {}).get("credentialSubject") or {}
     if parent is not None and parent_subject.get("invoker") != signer.did:
         raise ValueError(f"hand_off: the last link of the chain was given to {parent_subject.get('invoker')}, not {signer.did}")
+
+    # 0. The depth limits, before anything is asked or signed.
+    if check_depth is not False:
+        _check_depth(held, signer.did, resolve_card if resolve_card is not None else _default_card_resolver(context.http))
 
     # 1. An entry on the agent's own list.
     entry = context.send("entry", "POST", "/v1/status-list/entries", context.signed(STATUS_ENTRY_REQUEST_TYP, "/v1/status-list/entries", {}))

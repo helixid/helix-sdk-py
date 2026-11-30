@@ -347,7 +347,7 @@ CAPABILITY_ATTESTATION_SCHEMA: Dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://helixid.io/schemas/kya-os/capability-attestation/v1",
     "title": "KYA-OS Capability Attestation Credential",
-    "description": "KYA-OS story F-1 / C-B: one CapabilityAttestationCredential per capability (scope). credentialSubject.id is the agent DID (the card id), capability is the name a card's capabilities entry carries, validUntil bounds it, and a Bitstring status entry revokes it. Signed by the owner through the SDK or by the Helix issuer.",
+    "description": "KYA-OS story F-1 / C-B: one CapabilityAttestationCredential per capability (scope). credentialSubject.id is the agent DID (the card id), capability is the name a card's capabilities entry carries, validUntil bounds it, and a Bitstring status entry revokes it. Signed by the agent's account. maxDelegationDepth (optional) is the agent's delegation depth limit: how many links may sit below the agent in a chain; a service takes the smallest among the agent's base visas (Harish, 2026-11-30).",
     "type": "object",
     "required": ["@context", "id", "type", "issuer", "validFrom", "validUntil", "credentialSubject", "credentialStatus", "proof"],
     "properties": {
@@ -360,7 +360,11 @@ CAPABILITY_ATTESTATION_SCHEMA: Dict[str, Any] = {
         "credentialSubject": {
             "type": "object",
             "required": ["id", "capability"],
-            "properties": {"id": {"type": "string", "pattern": "^did:.+$"}, "capability": {"type": "string", "minLength": 1}},
+            "properties": {
+                "id": {"type": "string", "pattern": "^did:.+$"},
+                "capability": {"type": "string", "minLength": 1},
+                "maxDelegationDepth": {"enum": [0, 1, 2, 3, 4, 5]},
+            },
             "additionalProperties": False,
         },
         "credentialStatus": {"$ref": "#/$defs/BitstringStatusListEntry"},
