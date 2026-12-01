@@ -22,8 +22,9 @@ the tool call with the grant it holds; when the service asks for the user's
 consent it checks the service's signature on that answer, reads back a grant
 the user already gave (after a restart nothing was kept in a file), or hands
 the app the link and waits for the user, then sends the call again. Grants are
-kept per user and service, in memory (:class:`ConsentGrants`) or any
-:class:`ConsentGrantStore` (:class:`FileConsentGrantStore` outlives a restart).
+kept per user and service in memory (:class:`ConsentGrants`, a cache); after
+a restart they come back from Helix, where the agent files each grant it picks
+up under its own label for the person (:func:`find_filed_consent_grants`).
 A challenge that starts at the service names its Helix
 (:func:`verify_service_helix`), which the agent asks about the request made for
 it (:func:`find_challenge_consent`, :func:`await_challenge_consent`). A grant is never
@@ -43,15 +44,13 @@ Signer.
 
 from __future__ import annotations
 
-import json
-import os
 import re
 import time
 import uuid
 import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import quote, unquote, urlsplit
 
 from .credentials import evaluate_delegation_chain, invoker_of, link_origin_problems, validate_credential, verify_data_integrity
@@ -448,15 +447,20 @@ def find_challenge_consent(
     service_did: str,
     helix_consent: Mapping[str, str],
     *,
+    for_user: Optional[str] = None,
     http: Optional[Http] = None,
     now: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """Agent side: ``POST /v1/consent/challenges``, the state of the consent request the service made for this
     challenge (pending, approved with the grant, denied, expired), in a request the agent signs: only the agent the
     request names may read it. ``helix_consent`` is the challenge's ``{"helixUrl", "ref"}`` (its Helix already checked
-    with :func:`verify_service_helix`). None while there is none yet: the user has not logged in at the service."""
+    with :func:`verify_service_helix`). ``for_user`` is the agent's own label for the person: Helix files an approved
+    grant under it (a salted hash), to give it back after a restart (:func:`find_filed_consent_grants`). None while
+    there is none yet: the user has not logged in at the service."""
     audience = f"{_trim(helix_consent['helixUrl'])}/v1/consent/challenges"
     body = {"serviceDid": service_did, "challengeRef": helix_consent["ref"]}
+    if for_user is not None:
+        body["forUser"] = for_user
     response = _post(http, audience, _signed_request(body, signer, CONSENT_LOOKUP_TYP, audience, now if now is not None else time.time()))
     if response.status_code == 404:
         return None
@@ -471,6 +475,7 @@ def await_challenge_consent(
     service_did: str,
     helix_consent: Mapping[str, str],
     *,
+    for_user: Optional[str] = None,
     http: Optional[Http] = None,
     interval_seconds: float = 1.0,
     timeout_seconds: float = 300.0,
@@ -479,10 +484,10 @@ def await_challenge_consent(
     """Agent side: waits until the user decided on the request made for this challenge, and returns
     ``{consentId, hop, helixUrl}`` once the grant is checked. Raises when the user declined (at once), the request
     expired, or the time ran out. Also how a reused grant arrives: the service answered the request with it straight
-    away."""
+    away. ``for_user``: as for :func:`find_challenge_consent`."""
     deadline = time.time() + timeout_seconds
     while True:
-        result = find_challenge_consent(signer, service_did, helix_consent, http=http)
+        result = find_challenge_consent(signer, service_did, helix_consent, for_user=for_user, http=http)
         status = result.get("status") if result is not None else None
         if result is not None and status == "approved" and result.get("hop") is not None and result.get("consentId") is not None:
             hop = verify_consent_hop(result["hop"], signer.did, service_did)
@@ -492,6 +497,36 @@ def await_challenge_consent(
         if time.time() >= deadline:
             raise ConsentFlowError(ConsentReasons.TIMEOUT, "the user did not decide in time", 408)
         sleep(interval_seconds)
+
+
+def find_filed_consent_grants(
+    helix_url: str,
+    signer: Signer,
+    service_did: str,
+    for_user: str,
+    *,
+    http: Optional[Http] = None,
+    now: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Agent side: the live grants at ``service_did`` this agent filed at Helix under its label for a person
+    (``POST /v1/consent/grants`` with ``{serviceDid, forUser}``), newest first, each checked like a new one
+    (:func:`verify_consent_hop`); one that does not pass is left out. ``helix_url`` is the service's Helix (from its
+    checked challenge); ``signer`` the agent's Signer: only grants given to it come back. How an agent gets a
+    person's grant back after a restart, with nothing kept on disk."""
+    now_s = now if now is not None else time.time()
+    audience = f"{_trim(helix_url)}/v1/consent/grants"
+    response = _post(http, audience, _signed_request({"serviceDid": service_did, "forUser": for_user}, signer, CONSENT_LOOKUP_TYP, audience, now_s))
+    answer = _body(response)
+    if response.status_code >= 300:
+        raise _refusal(ConsentReasons.LOOKUP_REFUSED, "Helix refused the grant lookup", response.status_code, answer)
+    found = answer.get("grants") if isinstance(answer, Mapping) else None
+    grants: List[Dict[str, Any]] = []
+    for candidate in found if isinstance(found, list) else []:
+        try:
+            grants.append(verify_consent_hop(candidate, signer.did, service_did, now_s))
+        except Exception:  # noqa: BLE001 - not a grant this agent can carry here: left out
+            continue
+    return grants
 
 
 def list_consent_grants(
@@ -569,36 +604,10 @@ class ConsentGrantKey:
     user: Optional[str] = None
 
 
-class ConsentGrantStore(Protocol):
-    """Where an agent keeps the grants it was given, per user and service, and the link a user has not answered
-    yet. :class:`ConsentGrants` keeps them in memory; :class:`FileConsentGrantStore` in a JSON file, so they outlive
-    a restart."""
-
-    def get(self, key: ConsentGrantKey) -> Optional[Dict[str, Any]]:
-        """The grant held for this user at this service, while it is still valid."""
-        ...
-
-    def put(self, key: ConsentGrantKey, grant: Dict[str, Any]) -> None:
-        """Keeps ``grant``; a link the user was still deciding on is closed."""
-        ...
-
-    def drop(self, key: ConsentGrantKey) -> None:
-        """Forgets the grant (the service refused it, or the user withdrew)."""
-        ...
-
-    def pending(self, key: ConsentGrantKey) -> Optional[ConsentPrompt]:
-        """The link the user was given and has not answered yet, until the service stops waiting for it."""
-        ...
-
-    def set_pending(self, key: ConsentGrantKey, prompt: Optional[ConsentPrompt]) -> None:
-        """Remembers the link the user was given, or (None) forgets it."""
-        ...
-
-
 class ConsentGrants:
-    """The grants an agent holds, in memory, per user and service. Nothing is written anywhere: after a restart
-    :func:`call_with_consent` reads a grant back from Helix the first time a service asks for one. A grant past
-    its ``validUntil`` is forgotten. ``clock`` answers seconds since the epoch (default ``time.time``)."""
+    """The grants an agent holds, in memory, per user and service: a cache. Nothing is written anywhere. After a
+    restart :func:`call_with_consent` reads the person's live grants back from Helix, where it filed them under its
+    own label for that person when it picked them up. A grant past its ``validUntil`` is forgotten. ``clock`` answers seconds since the epoch (default ``time.time``)."""
 
     def __init__(self, *, clock: Optional[Callable[[], float]] = None) -> None:
         self._grants: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -643,97 +652,6 @@ class ConsentGrants:
             self._pending.pop(name, None)
         else:
             self._pending[name] = prompt
-
-
-def _prompt_to_json(prompt: ConsentPrompt) -> Dict[str, Any]:
-    out: Dict[str, Any] = {"authorizationUrl": prompt.authorization_url, "scopes": list(prompt.scopes), "expiresAt": prompt.expires_at, "message": prompt.message}
-    if prompt.helix_consent is not None:
-        out["helixConsent"] = dict(prompt.helix_consent)
-    return out
-
-
-def _prompt_from_json(value: Any) -> Optional[ConsentPrompt]:
-    if not isinstance(value, Mapping):
-        return None
-    try:
-        consent = value.get("helixConsent")
-        return ConsentPrompt(
-            authorization_url=value["authorizationUrl"],
-            scopes=list(value["scopes"]),
-            expires_at=value["expiresAt"],
-            message=value["message"],
-            helix_consent=dict(consent) if isinstance(consent, Mapping) else None,
-        )
-    except (KeyError, TypeError):
-        return None
-
-
-class FileConsentGrantStore:
-    """A :class:`ConsentGrantStore` in one JSON file, so an agent's grants outlive a restart. Keep the file private
-    (it is written with mode 0600): a grant is useless without the agent's key, but it says who allowed what. An
-    example; a database works the same way. ``clock`` answers seconds since the epoch (default ``time.time``). The
-    file is the one helix-sdk-js's ``FileConsentGrantStore`` writes."""
-
-    def __init__(self, path: Union[str, "os.PathLike[str]"], *, clock: Optional[Callable[[], float]] = None) -> None:
-        self._path = path
-        self._clock = clock if clock is not None else time.time
-
-    @staticmethod
-    def _key(key: ConsentGrantKey) -> str:
-        return json.dumps([key.service_did, key.user if key.user is not None else ""], separators=(",", ":"), ensure_ascii=False)
-
-    def _read(self) -> Dict[str, Dict[str, Any]]:
-        try:
-            with open(self._path, encoding="utf-8") as file:
-                data = json.load(file)
-        except Exception:  # noqa: BLE001 - a missing or unreadable file reads as empty
-            data = None
-        grants = data.get("grants") if isinstance(data, dict) else None
-        pending = data.get("pending") if isinstance(data, dict) else None
-        return {"grants": grants if isinstance(grants, dict) else {}, "pending": pending if isinstance(pending, dict) else {}}
-
-    def _write(self, data: Mapping[str, Any]) -> None:
-        descriptor = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-            json.dump(data, file, separators=(",", ":"), ensure_ascii=False)
-
-    def get(self, key: ConsentGrantKey) -> Optional[Dict[str, Any]]:
-        data = self._read()
-        name = self._key(key)
-        grant = data["grants"].get(name)
-        if grant is None:
-            return None
-        until = _parse_time(grant.get("validUntil")) if isinstance(grant, Mapping) else None
-        if until is not None and until > self._clock():
-            return grant  # type: ignore[no-any-return]
-        # Ended, or its end cannot be read.
-        del data["grants"][name]
-        self._write(data)
-        return None
-
-    def put(self, key: ConsentGrantKey, grant: Dict[str, Any]) -> None:
-        data = self._read()
-        name = self._key(key)
-        data["grants"][name] = grant
-        data["pending"].pop(name, None)
-        self._write(data)
-
-    def drop(self, key: ConsentGrantKey) -> None:
-        data = self._read()
-        data["grants"].pop(self._key(key), None)
-        self._write(data)
-
-    def pending(self, key: ConsentGrantKey) -> Optional[ConsentPrompt]:
-        prompt = _prompt_from_json(self._read()["pending"].get(self._key(key)))
-        return prompt if prompt is not None and prompt.expires_at > self._clock() else None
-
-    def set_pending(self, key: ConsentGrantKey, prompt: Optional[ConsentPrompt]) -> None:
-        data = self._read()
-        if prompt is None:
-            data["pending"].pop(self._key(key), None)
-        else:
-            data["pending"][self._key(key)] = _prompt_to_json(prompt)
-        self._write(data)
 
 
 @dataclass
@@ -791,7 +709,7 @@ def call_with_consent(
     service_did: str,
     send: Callable[[Dict[str, Any]], Any],
     resolve_did: DidResolver,
-    grants: Optional[ConsentGrantStore] = None,
+    grants: Optional[ConsentGrants] = None,
     for_user: Optional[str] = None,
     user: Optional[str] = None,
     on_authorization_required: Optional[Callable[[ConsentPrompt], Any]] = None,
@@ -808,8 +726,10 @@ def call_with_consent(
        one. A grant the service refuses is forgotten and the call is sent once more without it.
     2. When the service answers ``needs_authorization``, its signature on that answer is checked first. A
        challenge that starts at the service (``helixConsent``) names its Helix, accepted only when the service's
-       DID document agrees (:func:`verify_service_helix`). For a Helix consent page link, Helix is asked for a
-       grant the user already gave that covers the request (a restart loses nothing).
+       DID document agrees (:func:`verify_service_helix`); with ``for_user``, a grant the agent filed there under
+       that label that covers the request is used with no prompt (:func:`find_filed_consent_grants`). For a Helix
+       consent page link, Helix is asked for a grant the user already gave that covers the request (a restart
+       loses nothing).
     3. With none, ``on_authorization_required`` gets the link. By default the call waits for the user (through
        the request the service made for its challenge, or the Helix page's request) and sends the call again
        with the new grant; ``wait_for_user=False`` returns ``authorization_required`` instead, and the next call
@@ -819,19 +739,21 @@ def call_with_consent(
     service's answers. ``send`` sends one signed ``tools/call`` (``{"method", "params"}``) and returns the
     JSON-RPC ``result``; it raises when the service refuses the call, and an exception whose ``status``,
     ``http_status`` or ``status_code`` is 401 or 403 is read as "the service refused the grant". ``resolve_did``
-    resolves the service's DID document, to check its signature on a consent challenge. ``grants`` is where the
-    grants are kept: memory by default (one store per Signer), or any :class:`ConsentGrantStore`
-    (:class:`FileConsentGrantStore` outlives a restart). ``for_user`` is the agent's own id for the person it acts
-    for: each grant is kept under (this person, this service) and sent on later calls until it ends; omitted, the
-    one user of a single-user agent. ``user`` is the same (its earlier name). ``timeout_seconds`` is how long to
+    resolves the service's DID document, to check its signature on a consent challenge. ``grants`` is the in-memory
+    cache of grants, one per agent process (default: a cache kept for this Signer). ``for_user`` is the agent's own
+    label for the person it acts for: each grant is kept under (this person, this service), sent on later calls
+    until it ends, and filed at Helix under this label (a salted hash) when picked up, so it comes back after a
+    restart. A grant filed under another label, or under none, is never used for this person. Omitted: the one user
+    of a single-user agent, whose grants are cached only. ``user`` is the same (its earlier name). ``timeout_seconds`` is how long to
     wait for the user. ``clock`` answers seconds since the epoch.
 
     Returns :class:`CalledWithConsent` (``status`` ``ok``) or :class:`AuthorizationRequired` (``status``
     ``authorization_required``). Raises ConsentFlowError when the user declined or did not decide in time, and
     what ``send`` raises when the service refuses the call itself."""
     now = clock if clock is not None else time.time
-    store: ConsentGrantStore = grants if grants is not None else _grants_of(signer, clock)
-    key = ConsentGrantKey(service_did, for_user if for_user is not None else user)
+    store = grants if grants is not None else _grants_of(signer, clock)
+    label = for_user if for_user is not None else user
+    key = ConsentGrantKey(service_did, label)
     agent_did = signer.did
 
     def attempt(grant: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], Any]:
@@ -855,7 +777,7 @@ def call_with_consent(
     def answer_to(prompt: ConsentPrompt) -> Optional[Dict[str, Any]]:
         # Where the user's answer to ``prompt`` is read: the request made for the challenge, or (a Helix page link) that request.
         if prompt.helix_consent is not None:
-            return find_challenge_consent(signer, service_did, prompt.helix_consent, http=http, now=now())
+            return find_challenge_consent(signer, service_did, prompt.helix_consent, for_user=label, http=http, now=now())
         return fetch_consent_result(prompt.authorization_url, http)
 
     held = store.get(key)
@@ -904,6 +826,16 @@ def call_with_consent(
         message=challenge.message,
         helix_consent=challenge.helix_consent,
     )
+    if prompt.helix_consent is not None and label is not None:
+        # Nothing cached for this person here (a restart, say): the grants this agent filed at the service's Helix
+        # under its label for the person. One that covers the request is used, with no prompt; no other label's.
+        try:
+            filed = find_filed_consent_grants(prompt.helix_consent["helixUrl"], signer, service_did, label, http=http, now=now())
+        except Exception:  # noqa: BLE001 - the lookup is a shortcut: without it the user is asked
+            filed = []
+        covering = next((grant for grant in filed if all(scope in grant["credentialSubject"]["allowedAction"] for scope in prompt.scopes)), None)
+        if covering is not None:
+            return send_with(covering)
     if prompt.helix_consent is None:
         # A Helix consent page link: a grant the user already gave that covers this request needs no asking.
         try:
@@ -921,7 +853,14 @@ def call_with_consent(
     try:
         if prompt.helix_consent is not None:
             approved = await_challenge_consent(
-                signer, service_did, prompt.helix_consent, http=http, interval_seconds=interval_seconds, timeout_seconds=timeout_seconds, sleep=sleep
+                signer,
+                service_did,
+                prompt.helix_consent,
+                for_user=label,
+                http=http,
+                interval_seconds=interval_seconds,
+                timeout_seconds=timeout_seconds,
+                sleep=sleep,
             )
         else:
             approved = await_consent_hop(
@@ -944,8 +883,8 @@ def call_with_consent(
 __all__ = [
     "CONSENT_LOOKUP_TYP", "CONSENT_PASS_MAX_SECONDS", "CONSENT_PASS_TYP", "CONSENT_REQUEST_TYP", "CONSENT_WITHDRAWAL_TYP",
     "HELIX_ID_SERVICE_TYPE", "AuthorizationRequired", "CallWithConsentResult", "consent_page_url", "sign_consent_pass",
-    "CalledWithConsent", "ConsentGrantKey", "ConsentGrantStore", "ConsentGrants", "ConsentPrompt", "ConsentReasons",
-    "FileConsentGrantStore", "await_challenge_consent", "await_consent_hop", "call_with_consent", "consent_result_url",
-    "create_consent_request", "fetch_consent_result", "find_challenge_consent", "find_consent_grants", "helix_url_of",
+    "CalledWithConsent", "ConsentGrantKey", "ConsentGrants", "ConsentPrompt", "ConsentReasons",
+    "await_challenge_consent", "await_consent_hop", "call_with_consent", "consent_result_url",
+    "create_consent_request", "fetch_consent_result", "find_challenge_consent", "find_consent_grants", "find_filed_consent_grants", "helix_url_of",
     "list_consent_grants", "unsigned_root_grant", "verify_consent_hop", "verify_service_helix", "withdraw_consent",
 ]
