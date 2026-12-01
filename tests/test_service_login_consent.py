@@ -9,18 +9,21 @@ from __future__ import annotations
 import base64
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Union
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from helix_mcp_middleware import (
+    AuthorizationTarget,
     ChallengeContext,
     ConsentStart,
     ConsentStartUnknownError,
+    HelixConsentRef,
     MemoryConsentStartStore,
     MemoryResumeTokenStore,
     NeedsAuthorizationOptions,
+    StartedConsent,
     create_needs_authorization,
     create_service_login_consent,
 )
@@ -46,8 +49,9 @@ class Response:
 
 
 class FakeHelix:
-    def __init__(self, status: int = 201) -> None:
+    def __init__(self, status: int = 201, answer: str = "pending") -> None:
         self.status = status
+        self.answer = answer
         self.requests: List[str] = []
 
     def post(self, url: str, json: Any = None, timeout: float = 0) -> Response:
@@ -56,7 +60,8 @@ class FakeHelix:
             return Response(200, {"consentId": "c1", "userDid": "did:key:z", "revoked": ["c1"]})
         if self.status >= 300:
             return Response(self.status, {"error": {"code": "X"}})
-        return Response(201, {"id": "req-7", "authorizationUrl": f"{HELIX}/consent/req-7", "resultUrl": "", "expiresAt": 1, "status": "pending"})
+        created = {"id": "req-7", "authorizationUrl": f"{HELIX}/consent/req-7", "resultUrl": "", "expiresAt": 1, "status": self.answer}
+        return Response(201, {**created, **({"consentId": "grant-1"} if self.answer == "approved" else {})})
 
 
 def claims(jws: str) -> Dict[str, Any]:
@@ -64,8 +69,8 @@ def claims(jws: str) -> Dict[str, Any]:
     return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
 
 
-def start_id_of(url: str) -> str:
-    return parse_qs(urlsplit(url).query)["start"][0]
+def start_id_of(target: Union[str, AuthorizationTarget]) -> str:
+    return parse_qs(urlsplit(target if isinstance(target, str) else target.url).query)["start"][0]
 
 
 def test_points_the_challenge_at_the_service_then_creates_the_request_for_the_logged_in_user_and_signs_the_pass() -> None:
@@ -77,12 +82,15 @@ def test_points_the_challenge_at_the_service_then_creates_the_request_for_the_lo
     )
 
     link = consent.authorization_url(CONTEXT)
-    assert link.startswith("https://air.example/consent?lang=en&start=")
+    assert link.url.startswith("https://air.example/consent?lang=en&start=")
+    # The challenge also names this service's Helix and the start id, which the agent asks Helix about.
+    assert link.helix_consent == HelixConsentRef(helix_url=HELIX, ref=start_id_of(link))
     # Nothing reaches Helix until the user has logged in at the service.
     assert helix.requests == []
 
     started = consent.start(start_id_of(link), "ada")
-    assert started.request_id == "req-7"
+    assert started.request_id == "req-7" and started.reused is False
+    assert started.url is not None
     consent_pass = parse_qs(urlsplit(started.url).query)["pass"][0]
     assert started.url.startswith(f"{HELIX}/consent/req-7?pass=")
     assert claims(consent_pass)["aud"] == f"{HELIX}/consent/req-7"
@@ -93,9 +101,20 @@ def test_points_the_challenge_at_the_service_then_creates_the_request_for_the_lo
     assert request["serviceUserId"] == "ada"
     assert request["display"] == {"serviceName": "Helix Air"}
     assert request["returnUrl"] == "https://air.example/done"
+    assert request["challengeRef"] == start_id_of(link) and request["reuseLiveGrant"] is True
     assert request["grant"]["credentialSubject"]["invoker"] == AGENT
     assert request["grant"]["credentialSubject"]["allowedAction"] == ["flights:book"]
     assert request["grant"]["validUntil"].startswith(datetime.fromtimestamp(now + 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"))
+
+
+def test_sends_the_user_back_at_once_when_their_live_grant_already_answered_the_request() -> None:
+    helix = FakeHelix(201, "approved")
+    consent = create_service_login_consent(f"{HELIX}/", SERVICE, SIGNER, 60, "https://air.example/consent", return_url="https://air.example/done", http=helix)
+    # No Helix page, no pass.
+    assert consent.start(start_id_of(consent.authorization_url(CONTEXT)), "ada") == StartedConsent(url="https://air.example/done", request_id="req-7", reused=True)
+    assert len(helix.requests) == 1
+    bare = create_service_login_consent(HELIX, SERVICE, SIGNER, 60, "https://air.example/consent", http=helix)
+    assert bare.start(start_id_of(bare.authorization_url(CONTEXT)), "ada") == StartedConsent(url=None, request_id="req-7", reused=True)
 
 
 def test_uses_each_start_once_and_refuses_unknown_or_expired_ones() -> None:
@@ -148,6 +167,7 @@ def test_is_the_challenges_authorization_url() -> None:
     layer = create_needs_authorization(NeedsAuthorizationOptions(authorization_url=consent.authorization_url, store=MemoryResumeTokenStore()))
     challenge = layer.challenge(agent_did=AGENT, tool="book_flight", scopes=["flights:book"])
     assert challenge.challenge["authorizationUrl"].startswith("https://air.example/consent?start=")
+    assert challenge.challenge["helixConsent"] == {"helixUrl": HELIX, "ref": start_id_of(challenge.challenge["authorizationUrl"])}
 
 
 def test_memory_store_gives_each_start_back_once_and_drops_expired_ones() -> None:

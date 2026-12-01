@@ -188,6 +188,15 @@ class TestReadChallenge:
         assert na.read_challenge({**CHALLENGE, "authorizationUrl": "http://localhost:3700/authorize"}, now=NOW).authorization_url == "http://localhost:3700/authorize"
         assert na.read_challenge({**CHALLENGE, "expiresAt": 2_000_000_000}).scopes == ["orders:admin"]
 
+    def test_reads_the_helix_consent_of_a_challenge_that_starts_at_the_service(self) -> None:
+        ref = "start-0123456789abcdef"
+        read = na.read_challenge({**CHALLENGE, "helixConsent": {"helixUrl": "https://helix.example//", "ref": ref}}, now=NOW)
+        # The Helix URL without its trailing slashes, and the same member in the wire shape.
+        assert read.helix_consent == {"helixUrl": "https://helix.example", "ref": ref}
+        assert read.to_dict()["helixConsent"] == {"helixUrl": "https://helix.example", "ref": ref}
+        assert na.read_challenge(CHALLENGE, now=NOW).helix_consent is None
+        assert "helixConsent" not in na.read_challenge(CHALLENGE, now=NOW).to_dict()
+
     @pytest.mark.parametrize(
         "patch, reason",
         [
@@ -211,6 +220,15 @@ class TestReadChallenge:
             ({"display": {"hint": "link"}}, "challenge_malformed"),
             ({"display": {"hint": ["popup"]}}, "challenge_malformed"),
             ({"expiresAt": NOW}, "challenge_expired"),
+            ({"helixConsent": None}, "challenge_malformed"),
+            ({"helixConsent": "x"}, "challenge_malformed"),
+            ({"helixConsent": {"ref": "start-0123456789abcdef"}}, "challenge_malformed"),
+            ({"helixConsent": {"helixUrl": "ftp://h", "ref": "start-0123456789abcdef"}}, "challenge_malformed"),
+            ({"helixConsent": {"helixUrl": "not a url", "ref": "start-0123456789abcdef"}}, "challenge_malformed"),
+            ({"helixConsent": {"helixUrl": "http://[::1", "ref": "start-0123456789abcdef"}}, "challenge_malformed"),
+            ({"helixConsent": {"helixUrl": "https://helix.example", "ref": "short"}}, "challenge_malformed"),
+            ({"helixConsent": {"helixUrl": "https://helix.example", "ref": "r" * 201}}, "challenge_malformed"),
+            ({"helixConsent": {"helixUrl": "https://helix.example", "ref": 16}}, "challenge_malformed"),
         ],
     )
     def test_refuses_malformed(self, patch: Dict[str, Any], reason: str) -> None:

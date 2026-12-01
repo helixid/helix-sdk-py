@@ -10,7 +10,7 @@ substitution"), mirroring helix-sdk-js's core/kyaos/needs-authorization.ts.
 
 A service that lacks the authority for a call answers with a challenge
 ``{"error": "needs_authorization", "message", "authorizationUrl",
-"resumeToken", "expiresAt", "scopes", "display"?}`` as the tool result
+"resumeToken", "expiresAt", "scopes", "display"?, "helixConsent"?}`` as the tool result
 (``structuredContent``, and the same JSON as text), signed per L2-A with
 ``outcome: needs_authorization`` and a ``responseHash`` over the whole
 result. ``handle_needs_authorization`` verifies that proof against the
@@ -73,6 +73,10 @@ class NeedsAuthorizationChallenge:
     scopes: list
     display: Optional[Dict[str, Any]] = None
     error: str = NEEDS_AUTHORIZATION
+    #: Consent that starts at the service: ``{"helixUrl", "ref"}``, the Helix the service asks consent at and the
+    #: challenge's start reference. Trusted only after the proof verified, and the Helix only once the service's DID
+    #: document agrees (``helix_sdk.consent.verify_service_helix``).
+    helix_consent: Optional[Dict[str, str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """The challenge in its wire shape (camelCase), as the fixture and the JS SDK write it."""
@@ -86,6 +90,8 @@ class NeedsAuthorizationChallenge:
         }
         if self.display is not None:
             out["display"] = dict(self.display)
+        if self.helix_consent is not None:
+            out["helixConsent"] = dict(self.helix_consent)
         return out
 
 
@@ -157,6 +163,22 @@ def read_challenge(response: Any, now: Optional[float] = None) -> NeedsAuthoriza
             if not _is_string_list(hint) or any(h not in DISPLAY_HINTS for h in hint):
                 _refuse(ChallengeReasons.MALFORMED, f"challenge display.hint must list {', '.join(DISPLAY_HINTS)}")
             shown["hint"] = list(hint)
+    helix_consent: Optional[Dict[str, str]] = None
+    if "helixConsent" in found:
+        consent = found["helixConsent"]
+        if not _is_record(consent):
+            _refuse(ChallengeReasons.MALFORMED, "challenge helixConsent must be an object")
+        helix_url, ref = consent.get("helixUrl"), consent.get("ref")
+        try:
+            parts = urlsplit(helix_url) if isinstance(helix_url, str) else None
+        except ValueError:
+            parts = None
+        if parts is None or parts.scheme not in ("http", "https") or not parts.netloc:
+            _refuse(ChallengeReasons.MALFORMED, "challenge helixConsent.helixUrl must be an http(s) URL")
+        if not isinstance(ref, str) or not 16 <= len(ref) <= 200:
+            _refuse(ChallengeReasons.MALFORMED, "challenge helixConsent.ref must be the start reference")
+        assert isinstance(helix_url, str) and isinstance(ref, str)
+        helix_consent = {"helixUrl": helix_url.rstrip("/"), "ref": ref}
     now_seconds = int(time.time() if now is None else now)
     assert isinstance(expires_at, int)
     if expires_at <= now_seconds:
@@ -169,6 +191,7 @@ def read_challenge(response: Any, now: Optional[float] = None) -> NeedsAuthoriza
         expires_at=expires_at,
         scopes=list(scopes),
         display=shown,
+        helix_consent=helix_consent,
     )
 
 

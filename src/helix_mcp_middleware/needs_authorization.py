@@ -11,7 +11,7 @@ helix-sdk-js's mcp-middleware/src/needs-authorization.ts.
 When a call's delegation is missing or does not cover the tool's scopes the
 gate raises a NeedsAuthorizationError built here instead of the plain 403:
 ``{"error": "needs_authorization", "message", "authorizationUrl",
-"resumeToken", "expiresAt", "scopes", "display"?}``. The KYA-OS runtime
+"resumeToken", "expiresAt", "scopes", "display"?, "helixConsent"?}``. The KYA-OS runtime
 (L2-A) turns it into a tool result signed with ``outcome:
 needs_authorization`` and a ``responseHash`` over the whole result, so
 ``authorizationUrl`` is covered by the service signature and a proxy cannot
@@ -124,6 +124,26 @@ class ChallengeContext:
 
 
 @dataclass(frozen=True)
+class HelixConsentRef:
+    """The ``helixConsent`` member of a challenge (``{"helixUrl", "ref"}`` on the wire): consent that starts at the
+    service. Covered by the proof, like every member."""
+
+    #: The Helix API base URL the service's consent requests go to.
+    helix_url: str
+    #: The challenge's start reference: the agent names it when it asks Helix about the request made for this challenge.
+    ref: str
+
+
+@dataclass(frozen=True)
+class AuthorizationTarget:
+    """What an ``authorization_url`` function may answer besides the link alone: the link and the challenge's
+    ``helixConsent``."""
+
+    url: str
+    helix_consent: Optional[HelixConsentRef] = None
+
+
+@dataclass(frozen=True)
 class ChallengeInput:
     """Who the challenged caller is, beside the binding: what an ``authorization_url`` function of two
     arguments receives (story L3-H's create_helix_consent names the service user from ``oauth_subject``)."""
@@ -174,9 +194,10 @@ class ResumeRetry:
 @dataclass
 class NeedsAuthorizationOptions:
     #: The consent page: a URL, or a function of the challenge's ChallengeContext (and, with a second
-    #: parameter, its ChallengeInput: story L3-H's create_helix_consent creates a consent request at Helix
-    #: per challenge). Always covered by the proof.
-    authorization_url: Union[str, Callable[..., str]]
+    #: parameter, its ChallengeInput) answering the URL or an AuthorizationTarget (the URL and the challenge's
+    #: ``helixConsent``): create_service_login_consent answers the service's own consent page per challenge.
+    #: Always covered by the proof.
+    authorization_url: Union[str, Callable[..., Union[str, AuthorizationTarget]]]
     #: Default: the store KYAOS_NONCE_STORE leads to (resume_token_store_from_env: Redis on KYAOS_REDIS_URL
     #: when the replay store is Redis, memory otherwise). An explicit store wins.
     store: Optional[ResumeTokenStore] = None
@@ -300,11 +321,14 @@ class NeedsAuthorization:
         )
         return layer
 
-    def _url_of(self, context: ChallengeContext, details: ChallengeInput) -> str:
+    def _target_of(self, context: ChallengeContext, details: ChallengeInput) -> AuthorizationTarget:
         url = self._options.authorization_url
         if not callable(url):
-            return _normalise_url(url)
-        return _normalise_url(_sync(url(context, details) if _takes_two(url) else url(context), "authorization_url"))
+            return AuthorizationTarget(_normalise_url(url))
+        target = _sync(url(context, details) if _takes_two(url) else url(context), "authorization_url")
+        if isinstance(target, AuthorizationTarget):
+            return AuthorizationTarget(_normalise_url(target.url), target.helix_consent)
+        return AuthorizationTarget(_normalise_url(target))
 
     def _audit(
         self,
@@ -364,18 +388,19 @@ class NeedsAuthorization:
         details = ChallengeInput(
             agent_did=agent_did, tool=tool, scopes=list(context.scopes), missing=lacking, auth_method=auth_method, oauth_subject=oauth_subject, level=level, fresh=fresh
         )
-        authorization_url = self._url_of(context, details)
+        target = self._target_of(context, details)
         expires_at = self._now() + self.ttl_seconds
         token = _sync(self.store.issue(ResumeTokenBinding(agent_did, tool, list(context.scopes)), expires_at), "store.issue")
         shown = display if display is not None else self._options.display
         body: Dict[str, Any] = {
             "error": NEEDS_AUTHORIZATION,
             "message": message if message is not None else (self._options.message or _default_message)(context),
-            "authorizationUrl": authorization_url,
+            "authorizationUrl": target.url,
             "resumeToken": token,
             "expiresAt": int(expires_at),
             "scopes": list(context.scopes),
             **({"display": dict(shown)} if shown is not None else {}),
+            **({"helixConsent": {"helixUrl": target.helix_consent.helix_url, "ref": target.helix_consent.ref}} if target.helix_consent is not None else {}),
         }
         self._audit(context, lacking[0], auth_method, effective_scopes, oauth_subject, level, fresh)
         return NeedsAuthorizationError(body)
@@ -438,6 +463,8 @@ __all__ = [
     "ResumeRefusedError",
     "ResumeRefusalReasons",
     "ChallengeContext",
+    "HelixConsentRef",
+    "AuthorizationTarget",
     "RetryAuthorizerInput",
     "ChallengeInput",
     "RetryAuthorization",

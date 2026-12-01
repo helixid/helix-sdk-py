@@ -10,12 +10,14 @@ the page only with such a pass.
 1. ``authorization_url`` is the challenge's ``authorization_url`` function: per
    challenge it keeps what the challenge is for (the agent, the tool, the
    scopes) under a fresh start id, and answers the service's own page,
-   ``login_url?start=<id>``.
+   ``login_url?start=<id>``, with the challenge's ``helixConsent`` (this
+   service's Helix and the start id, which the agent asks Helix about).
 2. The service's page logs the user in, however the service does that, then
    calls ``start(start_id, user_id)``: the consent request is created at Helix
    for that user (who logged in, so there is no separate check of a named
    user), the pass is signed, and the answer is the Helix page URL to redirect
-   to.
+   to. When the user's live grant already answers the request, Helix answers
+   it at once: no Helix page, no second Allow.
 3. On Helix's page the user chooses; Helix signs the grant with the user's own
    key and sends them back to ``return_url``. The agent's retry carries the
    grant, which :func:`consent_retry_authorizer` verifies.
@@ -36,7 +38,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from helix_sdk import consent as helix_consent_api
 from helix_sdk.crypto.jws import Signer
 
-from .needs_authorization import ChallengeContext
+from .needs_authorization import AuthorizationTarget, ChallengeContext, HelixConsentRef
 
 
 @dataclass(frozen=True)
@@ -88,15 +90,21 @@ class ConsentStartUnknownError(Exception):
 
 @dataclass(frozen=True)
 class StartedConsent:
-    #: Helix's consent page with the pass: redirect the logged-in user here.
-    url: str
+    #: Where to send the logged-in user: Helix's consent page with the pass; or, when the user's live grant already
+    #: answered the request, the return URL. None when it was reused and no return URL is set: tell the user they can
+    #: go back to the agent.
+    url: Optional[str]
     #: The consent request at Helix.
     request_id: str
+    #: True when the user had already given this agent a live grant covering the request: no Helix page, no second Allow.
+    reused: bool
 
 
 @dataclass
 class ServiceLoginConsent:
-    authorization_url: Callable[[ChallengeContext], str]
+    #: The challenge's ``authorization_url``: keeps the challenge under a start id and answers this service's page,
+    #: with the challenge's ``helixConsent`` (this service's Helix and the start id, which the agent asks Helix about).
+    authorization_url: Callable[[ChallengeContext], AuthorizationTarget]
     start: Callable[..., StartedConsent]
     withdraw: Callable[[str], Dict[str, Any]]
 
@@ -133,11 +141,12 @@ def create_service_login_consent(
     starts: ConsentStartStore = store if store is not None else MemoryConsentStartStore()
     clock = now if now is not None else time.time
 
-    def authorization_url(context: ChallengeContext) -> str:
+    def authorization_url(context: ChallengeContext) -> AuthorizationTarget:
         start_id = secrets.token_urlsafe(18)
         starts.put(start_id, ConsentStart(agent_did=context.agent_did, tool=context.tool, scopes=list(context.scopes), expires_at=clock() + start_ttl_seconds))
         query = urlencode([*parse_qsl(login.query, keep_blank_values=True), ("start", start_id)])
-        return urlunsplit((login.scheme, login.netloc, login.path, query, login.fragment))
+        url = urlunsplit((login.scheme, login.netloc, login.path, query, login.fragment))
+        return AuthorizationTarget(url=url, helix_consent=HelixConsentRef(helix_url=helix_url.rstrip("/"), ref=start_id))
 
     def start(start_id: str, service_user_id: str, *, return_url: Optional[str] = None) -> StartedConsent:
         if not service_user_id:
@@ -155,12 +164,17 @@ def create_service_login_consent(
             ),
             display=display,
             return_url=back,
+            # The agent finds this request by the start id; and a live grant this user already gave the agent answers it at once.
+            challenge_ref=start_id,
+            reuse_live_grant=True,
             http=http,
             now=clock(),
         )
         request_id = str(created["id"])
+        if created.get("status") == "approved":
+            return StartedConsent(url=back, request_id=request_id, reused=True)
         consent_pass = helix_consent_api.sign_consent_pass(helix_url, signer, request_id, service_user_id, now=clock())
-        return StartedConsent(url=helix_consent_api.consent_page_url(helix_url, request_id, consent_pass), request_id=request_id)
+        return StartedConsent(url=helix_consent_api.consent_page_url(helix_url, request_id, consent_pass), request_id=request_id, reused=False)
 
     default_return_url = return_url
 

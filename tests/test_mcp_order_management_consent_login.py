@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, List, Tuple
+from typing import Any, List, Optional, Tuple
 
 import pytest
 
@@ -64,13 +64,19 @@ def test_shows_the_login_when_signed_out_then_sends_the_logged_in_user_to_helix(
 
 
 def test_says_the_link_expired_when_the_start_is_spent_and_answers_nothing_else() -> None:
-    def start(start_id: str, username: str) -> str:
+    def start(start_id: str, username: str) -> Optional[str]:
+        if start_id == "reused":
+            return None
         raise ValueError("This consent link is no longer valid: go back to the agent and try again")
 
     with login_app(start) as http:
         spent = http.post("/consent/login", data={"start": "used", "username": "ada", "password": "pw-a"})
         assert spent.status_code == 410
         assert "no longer valid" in spent.text
+        # The user's live grant already answered the request: no redirect, just "go back to the agent".
+        reused = http.post("/consent/login", data={"start": "reused", "username": "ada", "password": "pw-a"})
+        assert reused.status_code == 200
+        assert 'data-testid="sp-consent-reused"' in reused.text
         assert http.get("/consent/login").status_code == 404
         assert http.post("/consent/login", data={}).status_code == 401
         assert http.get("/other").status_code == 404

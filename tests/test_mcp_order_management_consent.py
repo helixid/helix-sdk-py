@@ -88,11 +88,14 @@ def test_consent_from_settings_points_at_this_service_starts_at_helix_for_the_lo
     url_of, authorize, start = consent_from_settings(
         ConsentSettings(helix_url="https://helix.example", window_seconds=60, users={"ada": "pw"}, service_name="Orders"), SERVICE, signer, lambda: verifier[0], "https://shop.example/consent", http=helix
     )
-    link = url_of(ChallengeContext(agent_did=AGENT, tool="list_orders", scopes=["orders:read"]))
+    target = url_of(ChallengeContext(agent_did=AGENT, tool="list_orders", scopes=["orders:read"]))
+    link = target.url
     assert link.startswith("https://shop.example/consent?start=")
+    assert target.helix_consent is not None
+    assert (target.helix_consent.helix_url, target.helix_consent.ref) == ("https://helix.example", link.split("start=")[1])
     assert helix.requests == []
     url = start(link.split("start=")[1], "ada")
-    assert url.startswith("https://helix.example/consent/x?pass=")
+    assert url is not None and url.startswith("https://helix.example/consent/x?pass=")
     assert claims(helix.requests[0])["serviceUserId"] == "ada"
     assert claims(helix.requests[0])["display"] == {"serviceName": "Orders"}
     retry = RetryAuthorizerInput(credential={"id": "hop"}, token=ResumeTokenRecord(AGENT, "list_orders", ["orders:read"], 0), agent_did=AGENT, tool="list_orders", scopes=["orders:read"])

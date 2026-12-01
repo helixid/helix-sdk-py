@@ -13,7 +13,14 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
-from helix_mcp_middleware import RetryAuthorization, RetryAuthorizer, RetryAuthorizerInput, consent_retry_authorizer, create_service_login_consent
+from helix_mcp_middleware import (
+    AuthorizationTarget,
+    RetryAuthorization,
+    RetryAuthorizer,
+    RetryAuthorizerInput,
+    consent_retry_authorizer,
+    create_service_login_consent,
+)
 from helix_sdk.crypto.jws import Signer
 
 CONSENT_VARIABLES = ("KYAOS_HELIX_CONSENT_URL", "KYAOS_CONSENT_WINDOW_SECONDS", "KYAOS_CONSENT_USERS", "KYAOS_CONSENT_SERVICE_NAME")
@@ -71,9 +78,10 @@ def read_consent_settings(env: Mapping[str, str]) -> Optional[ConsentSettings]:
 
 def consent_from_settings(
     settings: ConsentSettings, service_did: str, signer: Signer, verifier_of: Callable[[], Any], login_url: str, http: Any = None
-) -> Tuple[Callable[..., str], RetryAuthorizer, Callable[[str, str], str]]:
-    """The challenge's consent page (this service's own, ``login_url``), the retry authorizer, and the step after
-    the login (``start``: the Helix page with the pass); the verifier is read when a retry arrives."""
+) -> Tuple[Callable[..., AuthorizationTarget], RetryAuthorizer, Callable[[str, str], Optional[str]]]:
+    """The challenge's consent page (this service's own, ``login_url``, with the challenge's ``helixConsent``), the
+    retry authorizer, and the step after the login (``start``: the Helix page with the pass, or None when the user's
+    live grant already answered the request); the verifier is read when a retry arrives."""
     consent = create_service_login_consent(
         settings.helix_url,
         service_did,
@@ -90,7 +98,7 @@ def consent_from_settings(
             raise ValueError("no local verifier: the retry cannot be verified here")
         return consent_retry_authorizer(verifier)(details)
 
-    def start(start_id: str, username: str) -> str:
+    def start(start_id: str, username: str) -> Optional[str]:
         return consent.start(start_id, username).url
 
     return consent.authorization_url, authorize, start

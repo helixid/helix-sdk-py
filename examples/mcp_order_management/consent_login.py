@@ -3,7 +3,7 @@
 """This service's consent page, where consent starts (parity with the JS sample's consent-login.ts): the
 challenge's link lands on ``GET /consent?start=<id>``. Signed out, the user sees this service's login (demo users
 from KYAOS_CONSENT_USERS); signed in, the service creates the consent request at Helix for that user and redirects
-there with a pass it signed. Helix runs no login of its own and opens its page only with that pass. A real service
+there with a pass it signed (or, when the user's live grant already answered the request, says it is already allowed). Helix runs no login of its own and opens its page only with that pass. A real service
 uses its own sign-in here instead of the demo users."""
 
 from __future__ import annotations
@@ -39,9 +39,11 @@ async def _form(receive: Callable[[], Awaitable[Dict[str, Any]]]) -> Dict[str, s
 
 
 class ConsentLogin:
-    """Answers ``/consent`` and ``/consent/login``; ``handle`` is False for any other request."""
+    """Answers ``/consent`` and ``/consent/login``; ``handle`` is False for any other request. ``start``: after the
+    login, the Helix consent page URL (with the pass) for that user, or None when the user's live grant already
+    answered the request; raises for a spent or unknown start."""
 
-    def __init__(self, users: Mapping[str, str], start: Callable[[str, str], str], service_name: Optional[str] = None) -> None:
+    def __init__(self, users: Mapping[str, str], start: Callable[[str, str], Optional[str]], service_name: Optional[str] = None) -> None:
         self._users = dict(users)
         self._start = start
         self._name = service_name or "Order Management"
@@ -76,6 +78,10 @@ class ConsentLogin:
             url = self._start(start_id, username)
         except Exception as error:  # noqa: BLE001 - a spent or unknown start, or Helix refused the request
             await self._page(send, 410, "Consent link expired", f'<p data-testid="sp-consent-expired">{html.escape(str(error))}</p>', headers)
+            return
+        if url is None:
+            # The user already allowed this agent: nothing to ask, the agent picks the grant up by itself.
+            await self._page(send, 200, "Already allowed", '<p data-testid="sp-consent-reused">You already allowed this. You can go back to the agent.</p>', headers)
             return
         await self._send(send, 303, [(b"location", url.encode()), (b"referrer-policy", b"no-referrer"), *(headers or [])])
 
