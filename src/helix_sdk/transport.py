@@ -157,7 +157,9 @@ class HelixTransport:
     - ``signer``: the agent's Signer. Default from the environment (``HELIX_AGENT_DID`` with ``HELIX_SIGNING_KEY``
       or ``HELIX_API_KEY``).
     - ``service_did``: the service's DID, when known already; default read from the service's ``/.well-known/mcp``.
-    - ``user``: the app's own name for the user the agent acts for; omitted, the one user of a single-user agent.
+    - ``user``: the app's own label for the user the agent acts for: the grant is filed and found under it. Calls
+      the service accepts without consent need none; once it asks for user consent, a call without one fails
+      (``for_user_required``).
     - ``grants``: where grants are kept; default one store per Signer.
     - ``on_authorization_required``: called with the consent link, besides the tool result that carries it.
     - ``require_signed_answers``: whether the service's answers must carry a signature that holds. Default: when
