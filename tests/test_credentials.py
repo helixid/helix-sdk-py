@@ -395,7 +395,16 @@ class TestChain:
         assert evaluation.responsible_party == USER.did and evaluation.leaf_invoker == AGENT.did
         assert evaluation.invocation_target == RESOURCE and evaluation.allowed_action == ["read:orders"] and evaluation.depth == 2
         assert evaluate_delegation_chain(hops, resource_owner=USER.did, now_ms=NOW).ok
+
+    def test_reads_the_clock_from_the_wall_when_none_is_injected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        hops = _chain()
+        # The system clock, fixed: inside the chain's window, then past its end (2026-12-01).
+        from helix_sdk import credentials as credentials_module
+
+        monkeypatch.setattr(credentials_module, "_now_ms", lambda: NOW)
         assert evaluate_delegation_chain(hops).ok
+        monkeypatch.setattr(credentials_module, "_now_ms", lambda: parse_date_time("2026-12-02T00:00:00Z"))
+        assert evaluate_delegation_chain(hops).code == "delegation_expired"
 
     def test_bounded_before_parsing(self) -> None:
         junk = ["not a hop"] * 11
