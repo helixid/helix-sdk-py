@@ -1,5 +1,18 @@
 # Changelog
 
+## [5.0.0](https://github.com/helixid/helix-sdk-py/compare/helixid-sdk-py-v4.0.0...helixid-sdk-py-v5.0.0) (2026-12-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* for_user is required once the service asks for user consent
+* consent starts at the service's login; create_helix_consent is removed, the agent finds its grant by its challenge and its own user label
+
+### Features
+
+* consent starts at the service's login; create_helix_consent is removed, the agent finds its grant by its challenge and its own user label ([07813b3](https://github.com/helixid/helix-sdk-py/commit/07813b3ecf3a12fa407fb6343e1ce378ceb45100))
+* for_user is required once the service asks for user consent ([2e846fe](https://github.com/helixid/helix-sdk-py/commit/2e846fe5e70e0aa39ac555ed19c1353f0f53c6c0))
+
 ## [4.0.0](https://github.com/helixid/helix-sdk-py/compare/helixid-sdk-py-v3.1.0...helixid-sdk-py-v4.0.0) (2026-11-30)
 
 
