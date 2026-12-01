@@ -46,7 +46,7 @@ import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from .credentials import evaluate_delegation_chain, invoker_of, link_origin_problems, validate_credential, verify_data_integrity
 from .crypto.jws import Signer, sign_jws
@@ -59,6 +59,10 @@ from .verifier.resolve import did_key_document
 CONSENT_REQUEST_TYP = "helix-consent-request+jwt"
 CONSENT_LOOKUP_TYP = "helix-consent-lookup+jwt"
 CONSENT_WITHDRAWAL_TYP = "helix-consent-withdrawal+jwt"
+#: A service handing its logged-in user to Helix's consent page.
+CONSENT_PASS_TYP = "helix-consent-pass+jwt"
+#: The longest a consent pass may live; Helix refuses a longer one.
+CONSENT_PASS_MAX_SECONDS = 120
 
 
 class ConsentReasons:
@@ -175,6 +179,33 @@ def create_consent_request(
     if not isinstance(answer, Mapping) or not isinstance(answer.get("id"), str) or not isinstance(answer.get("authorizationUrl"), str):
         raise ConsentFlowError(ConsentReasons.REQUEST_REFUSED, "Helix answered the consent request without an authorizationUrl", 502)
     return dict(answer)
+
+
+def sign_consent_pass(
+    helix_url: str,
+    signer: Signer,
+    request_id: str,
+    service_user_id: str,
+    *,
+    ttl_seconds: int = CONSENT_PASS_MAX_SECONDS,
+    now: Optional[float] = None,
+) -> str:
+    """Service side: the pass that opens Helix's consent page for one request and the user the service just
+    logged in. Short-lived (``ttl_seconds``, 1 to :data:`CONSENT_PASS_MAX_SECONDS`) and used once: the service
+    redirects its user with it at once (:func:`consent_page_url`). Helix opens the page only with it."""
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not 1 <= ttl_seconds <= CONSENT_PASS_MAX_SECONDS:
+        raise ValueError(f"sign_consent_pass: ttl_seconds must be a whole number from 1 to {CONSENT_PASS_MAX_SECONDS}")
+    if not service_user_id:
+        raise ValueError("sign_consent_pass: service_user_id names the logged-in user")
+    issued = int(now if now is not None else time.time())
+    body = {"consentRequestId": request_id, "serviceUserId": service_user_id, "exp": issued + ttl_seconds}
+    return _signed_request(body, signer, CONSENT_PASS_TYP, consent_page_url(helix_url, request_id), issued)
+
+
+def consent_page_url(helix_url: str, request_id: str, consent_pass: Optional[str] = None) -> str:
+    """Helix's consent page for ``request_id``, with the service's pass when given (where the service redirects its user)."""
+    page = f"{_trim(helix_url)}/consent/{quote(request_id, safe='')}"
+    return page if consent_pass is None else f"{page}?pass={quote(consent_pass, safe='')}"
 
 
 def withdraw_consent(helix_url: str, signer: Signer, consent_id: str, *, http: Optional[Http] = None, now: Optional[float] = None) -> Dict[str, Any]:
@@ -637,7 +668,8 @@ def call_with_consent(
 
 
 __all__ = [
-    "CONSENT_LOOKUP_TYP", "CONSENT_REQUEST_TYP", "CONSENT_WITHDRAWAL_TYP", "AuthorizationRequired", "CallWithConsentResult",
+    "CONSENT_LOOKUP_TYP", "CONSENT_PASS_MAX_SECONDS", "CONSENT_PASS_TYP", "CONSENT_REQUEST_TYP", "CONSENT_WITHDRAWAL_TYP",
+    "AuthorizationRequired", "CallWithConsentResult", "consent_page_url", "sign_consent_pass",
     "CalledWithConsent", "ConsentGrantKey", "ConsentGrants", "ConsentPrompt", "ConsentReasons", "await_consent_hop",
     "call_with_consent", "consent_result_url", "create_consent_request", "fetch_consent_result", "find_consent_grants",
     "helix_url_of", "list_consent_grants", "unsigned_root_grant", "verify_consent_hop", "withdraw_consent",
