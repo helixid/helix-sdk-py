@@ -194,6 +194,15 @@ class TestCreate:
         na.challenge(agent_did=AGENT, tool=TOOL, scopes=SCOPES)
         assert isinstance(seen[0], TypeError) and "async_helixid_mcp_middleware" in str(seen[0])
 
+        # An awaitable with nothing to close (a Future) from the authorization_url function is refused the same way.
+        loop = asyncio.new_event_loop()
+        try:
+            pending = create_needs_authorization(NeedsAuthorizationOptions(authorization_url=lambda context: loop.create_future()))
+            with pytest.raises(TypeError, match="authorization_url returned an awaitable"):
+                pending.challenge(agent_did=AGENT, tool=TOOL, scopes=SCOPES)
+        finally:
+            loop.close()
+
         async def authorizer(_request: RetryAuthorizerInput) -> RetryAuthorization:
             return RetryAuthorization(scopes=SCOPES)
 

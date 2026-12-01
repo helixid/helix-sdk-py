@@ -705,6 +705,7 @@ class TestHttp:
             "bearer_methods_supported": ["header"], "resource_name": "X",
         }
         assert build_protected_resource_metadata(AUD) == {"resource": AUD, "bearer_methods_supported": ["header"]}
+        assert build_protected_resource_metadata(AUD, resource_documentation="https://docs.example")["resource_documentation"] == "https://docs.example"
 
     def test_missing_credentials_is_401_with_both_challenges_and_no_error(self) -> None:
         res = to_http_error_response(denied(lambda: gate(verifier=verifying([]))({"name": "t"})), META_URL)

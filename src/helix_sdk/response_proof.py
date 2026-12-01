@@ -223,7 +223,8 @@ def read_response_proof(meta: Any) -> Optional[Dict[str, Any]]:
 # ── verification ──────────────────────────────────────────────────────────────
 
 
-def _as_did_resolver(source: Any) -> DidResolver:
+def as_did_resolver(source: Any) -> DidResolver:
+    """A resolver function over either resolver shape: a function, or an object with ``resolve(did)``."""
     if callable(source):
         return source  # type: ignore[no-any-return]
     resolve = getattr(source, "resolve", None)
@@ -274,7 +275,7 @@ def verify_detached_proof(
     if jwk is not None:
         verification = verify_jws(proof["jws"], jwk, expected_kid=meta["kid"], expected_did=meta["did"])
     else:
-        verification = verify_jws_by_kid(proof["jws"], _as_did_resolver(resolve_did), expected_kid=meta["kid"], expected_did=meta["did"])
+        verification = verify_jws_by_kid(proof["jws"], as_did_resolver(resolve_did), expected_kid=meta["kid"], expected_did=meta["did"])
     if verification.payload_bytes.decode("utf-8", errors="replace") != proof_payload(meta):
         _refuse(ProofReasons.PAYLOAD_MISMATCH, "the signed payload is not the canonical form of the proof meta")
     now_seconds = int(time.time() if now is None else now)

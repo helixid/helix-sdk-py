@@ -188,14 +188,17 @@ result = kyaos.consent.call_with_consent(
     service_did=os.environ["TARGET_SERVICE"],
     send=send,
     resolve_did=resolve_did,  # resolves the service's DID document
-    user="ada",               # your own name for the user; leave out for a one-user agent
+    for_user="ada",           # your own label for the user: required once the service asks for consent
     on_authorization_required=lambda prompt: print(f"Open {prompt.authorization_url} to allow this"),
 )
 ```
 
 There is no chain file to create or keep. The grant is held in memory per
-user and service. After a restart the SDK reads it back from Helix the first
-time the service asks. A grant is never renewed: when it ends, or the user
+user and service, and filed at Helix under `for_user` when the agent picks it
+up. After a restart the SDK reads it back from Helix, under that label, the
+first time the service asks. Calls a service accepts without consent need no
+`for_user`; once a service asks for user consent, a call without one raises
+`ConsentFlowError` with reason `for_user_required`. A grant is never renewed: when it ends, or the user
 withdraws it, the user is asked again. Pass `wait_for_user=False` to get a
 result with `status == "authorization_required"` and the `authorization_url`
 back at once; the next call picks the grant up after the user approved.

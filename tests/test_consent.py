@@ -28,16 +28,20 @@ from helix_sdk.consent import (
     ConsentGrantKey,
     ConsentGrants,
     ConsentPrompt,
+    await_challenge_consent,
     await_consent_hop,
     call_with_consent,
     consent_result_url,
     create_consent_request,
     fetch_consent_result,
+    find_challenge_consent,
     find_consent_grants,
+    find_filed_consent_grants,
     helix_url_of,
     list_consent_grants,
     unsigned_root_grant,
     verify_consent_hop,
+    verify_service_helix,
     withdraw_consent,
 )
 from helix_sdk.credential_store import sign_attestation_document
@@ -411,15 +415,19 @@ def chain_ids(sent: List[Dict[str, Any]]) -> List[Optional[List[str]]]:
     return [None if chain_of(request) is None else [link["id"] for link in chain_of(request) or []] for request in sent]
 
 
-def challenge(request: Dict[str, Any], by: EnvSigner = SERVICE_SIGNER, authorization_url: str = PAGE) -> Dict[str, Any]:
+_NO_CONSENT: Any = object()
+
+
+def challenge(request: Dict[str, Any], by: EnvSigner = SERVICE_SIGNER, authorization_url: str = PAGE, helix_consent: Any = _NO_CONSENT) -> Dict[str, Any]:
     """The service's signed needs_authorization answer to ``request``, as the gate sends it."""
-    body = {
+    body: Dict[str, Any] = {
         "error": NEEDS_AUTHORIZATION,
         "message": ASKS,
         "authorizationUrl": authorization_url,
         "resumeToken": "resume-token-0000000000000000000000000000",
         "expiresAt": int(time.time()) + 600,
         "scopes": ["orders:read"],
+        **({} if helix_consent is _NO_CONSENT else {"helixConsent": helix_consent}),
     }
     result = {"isError": True, "content": [{"type": "text", "text": json.dumps(body, separators=(",", ":"))}], "structuredContent": body}
     meta = {
@@ -532,7 +540,7 @@ def test_call_with_consent_after_a_restart_reads_the_grant_back_from_helix_and_d
     def asked(prompt: ConsentPrompt) -> None:
         raise AssertionError("asked")
 
-    result = call_with_consent(CALL, **BASE, send=shop.send, http=helix, grants=ConsentGrants(), on_authorization_required=asked)
+    result = call_with_consent(CALL, for_user="ada", **BASE, send=shop.send, http=helix, grants=ConsentGrants(), on_authorization_required=asked)
     assert result.status == "ok" and result.grant["id"] == grant["id"]
     claims = claims_of(helix.calls[0]["request"])
     assert claims["iss"] == AGENT and claims["requestId"] == "req-1"
@@ -545,7 +553,7 @@ def test_call_with_consent_without_waiting_hands_back_the_link_then_picks_the_gr
     state = ["pending"]
     helix = FakeHelix({GRANTS_ROUTE: lambda body: Response(503, {}), RESULT_ROUTE: lambda body: result_of(state[0], grant if state[0] == "approved" else None)})
     grants = ConsentGrants()
-    options = {**BASE, "send": shop.send, "http": helix, "grants": grants, "wait_for_user": False}
+    options = {**BASE, "for_user": "ada", "send": shop.send, "http": helix, "grants": grants, "wait_for_user": False}
     first = call_with_consent(CALL, **options)
     assert isinstance(first, AuthorizationRequired)
     assert first == AuthorizationRequired(authorization_url=PAGE, scopes=["orders:read"], expires_at=first.expires_at, message=ASKS)
@@ -557,7 +565,7 @@ def test_call_with_consent_without_waiting_hands_back_the_link_then_picks_the_gr
     later = call_with_consent(CALL, **options)
     assert later.status == "ok" and later.grant["id"] == grant["id"]
     assert chain_ids(shop.sent) == [None, [grant["id"]]]
-    assert grants.pending(ConsentGrantKey(SERVICE)) is None
+    assert grants.pending(ConsentGrantKey(SERVICE, "ada")) is None
 
 
 def test_call_with_consent_asks_again_when_the_user_declined_the_earlier_link_or_helix_no_longer_knows_it() -> None:
@@ -565,7 +573,7 @@ def test_call_with_consent_asks_again_when_the_user_declined_the_earlier_link_or
     answer = [result_of("denied")]
     helix = FakeHelix({GRANTS_ROUTE: lambda body: Response(200, {}), RESULT_ROUTE: lambda body: answer[0]})
     grants = ConsentGrants()
-    options = {**BASE, "send": shop.send, "http": helix, "grants": grants, "wait_for_user": False}
+    options = {**BASE, "for_user": "ada", "send": shop.send, "http": helix, "grants": grants, "wait_for_user": False}
     call_with_consent(CALL, **options)
     assert call_with_consent(CALL, **options).status == "authorization_required"
     assert len(shop.sent) == 2
@@ -579,29 +587,29 @@ def test_call_with_consent_raises_when_declined_or_too_slow_and_shows_nothing_it
     denied = FakeHelix({RESULT_ROUTE: lambda body: result_of("denied")})
     grants = ConsentGrants()
     with pytest.raises(ConsentFlowError) as error:
-        call_with_consent(CALL, **BASE, send=shop.send, http=denied, grants=grants)
+        call_with_consent(CALL, for_user="ada", **BASE, send=shop.send, http=denied, grants=grants)
     assert error.value.reason == "consent_not_approved"
-    assert grants.pending(ConsentGrantKey(SERVICE)) is None
+    assert grants.pending(ConsentGrantKey(SERVICE, "ada")) is None
     slow = FakeHelix({RESULT_ROUTE: lambda body: result_of("pending")})
     with pytest.raises(ConsentFlowError) as error:
-        call_with_consent(CALL, **BASE, send=shop.send, http=slow, grants=grants, timeout_seconds=0)
+        call_with_consent(CALL, for_user="ada", **BASE, send=shop.send, http=slow, grants=grants, timeout_seconds=0)
     assert error.value.reason == "consent_timeout"
     # The user may still answer that link: a later call looks at it first.
-    assert grants.pending(ConsentGrantKey(SERVICE)).authorization_url == PAGE
+    assert grants.pending(ConsentGrantKey(SERVICE, "ada")).authorization_url == PAGE
 
     def closed(body: Any) -> Response:
         raise RuntimeError("socket closed")
 
     fresh = ConsentGrants()
     with pytest.raises(RuntimeError, match="socket closed"):
-        call_with_consent(CALL, **BASE, send=shop.send, http=FakeHelix({RESULT_ROUTE: closed}), grants=fresh)
-    assert fresh.pending(ConsentGrantKey(SERVICE)) is None
+        call_with_consent(CALL, for_user="ada", **BASE, send=shop.send, http=FakeHelix({RESULT_ROUTE: closed}), grants=fresh)
+    assert fresh.pending(ConsentGrantKey(SERVICE, "ada")) is None
     # Signed by another key than the service's: the link is never shown.
     forged = Shop([], by=EnvSigner(did=SERVICE, env_var="K", env={"K": generate_key_pair().private_key}), authorization_url="https://evil.example/consent/x")
     shown: List[ConsentPrompt] = []
     unasked = FakeHelix({})
     with pytest.raises(Exception) as refused:
-        call_with_consent(CALL, **BASE, send=forged.send, http=unasked, grants=ConsentGrants(), on_authorization_required=shown.append)
+        call_with_consent(CALL, for_user="ada", **BASE, send=forged.send, http=unasked, grants=ConsentGrants(), on_authorization_required=shown.append)
     assert not isinstance(refused.value, ConsentFlowError)
     assert shown == [] and unasked.calls == []
 
@@ -611,9 +619,9 @@ def test_call_with_consent_forgets_a_grant_the_service_refuses_and_leaves_other_
     shop = Shop([fresh["id"]])
     helix = FakeHelix({GRANTS_ROUTE: lambda body: Response(200, {"grants": [fresh]})})
     grants = ConsentGrants()
-    here = ConsentGrantKey(SERVICE)
+    here = ConsentGrantKey(SERVICE, "ada")
     grants.put(here, withdrawn)
-    result = call_with_consent(CALL, **BASE, send=shop.send, http=helix, grants=grants)
+    result = call_with_consent(CALL, for_user="ada", **BASE, send=shop.send, http=helix, grants=grants)
     assert result.status == "ok" and result.grant["id"] == fresh["id"]
     assert chain_ids(shop.sent) == [[withdrawn["id"]], None, [fresh["id"]]]
     assert grants.get(here)["id"] == fresh["id"]
@@ -621,27 +629,27 @@ def test_call_with_consent_forgets_a_grant_the_service_refuses_and_leaves_other_
     for error in (Refused("bad gateway", status=502), Refused("no status at all")):
         down = Failing(error)
         with pytest.raises(Refused, match=str(error)):
-            call_with_consent(CALL, **BASE, send=down, http=helix, grants=grants)
+            call_with_consent(CALL, for_user="ada", **BASE, send=down, http=helix, grants=grants)
         assert down.calls == 1
         assert grants.get(here)["id"] == fresh["id"]
     # A refusal with no grant in hand is not a consent matter (the agent itself is refused).
     refusing = Failing(Refused("revoked agent", http_status=403))
     with pytest.raises(Refused, match="revoked agent"):
-        call_with_consent(CALL, **BASE, send=refusing, http=helix, grants=ConsentGrants())
+        call_with_consent(CALL, for_user="ada", **BASE, send=refusing, http=helix, grants=ConsentGrants())
     assert refusing.calls == 1
     # The grant is refused and so is the call without it, under each name a transport gives the status.
     for status in ({"http_status": 403}, {"status_code": 401}, {"status": 403}):
         grants.put(here, fresh)
         never = Failing(Refused("refused", **status))
         with pytest.raises(Refused, match="refused"):
-            call_with_consent(CALL, **BASE, send=never, http=helix, grants=grants)
+            call_with_consent(CALL, for_user="ada", **BASE, send=never, http=helix, grants=grants)
         assert never.calls == 2
         assert grants.get(here) is None
     # The first name that is set decides: status 500 is not a refusal, whatever the others say.
     grants.put(here, fresh)
     mixed = Failing(Refused("server error", status=500, http_status=403))
     with pytest.raises(Refused, match="server error"):
-        call_with_consent(CALL, **BASE, send=mixed, http=helix, grants=grants)
+        call_with_consent(CALL, for_user="ada", **BASE, send=mixed, http=helix, grants=grants)
     assert mixed.calls == 1 and grants.get(here)["id"] == fresh["id"]
 
 
@@ -658,9 +666,9 @@ def test_call_with_consent_gets_a_new_grant_when_the_service_asks_anyway_and_nev
 
     helix = FakeHelix({GRANTS_ROUTE: lambda body: Response(200, {"grants": [wider]})})
     grants = ConsentGrants()
-    here = ConsentGrantKey(SERVICE)
+    here = ConsentGrantKey(SERVICE, "ada")
     grants.put(here, narrow)
-    result = call_with_consent(CALL, **BASE, send=send, http=helix, grants=grants)
+    result = call_with_consent(CALL, for_user="ada", **BASE, send=send, http=helix, grants=grants)
     assert result.status == "ok" and result.grant["id"] == wider["id"]
     assert chain_ids(sent) == [[narrow["id"]], [wider["id"]]]
     assert grants.get(here)["id"] == wider["id"]
@@ -669,7 +677,7 @@ def test_call_with_consent_gets_a_new_grant_when_the_service_asks_anyway_and_nev
     ended.put(here, hop(valid_for=1))
     now[0] += 2
     sent.clear()
-    call_with_consent(CALL, **BASE, send=send, http=helix, grants=ended, clock=lambda: now[0])
+    call_with_consent(CALL, for_user="ada", **BASE, send=send, http=helix, grants=ended, clock=lambda: now[0])
     assert chain_of(sent[0]) is None
 
 
@@ -678,7 +686,7 @@ def test_call_with_consent_keeps_one_store_per_signer_when_none_is_given_and_run
     shop = Shop([grant["id"]])
     helix = FakeHelix({GRANTS_ROUTE: lambda body: Response(200, {"grants": [grant]})})
     signer = EnvSigner(did=AGENT, env_var="K", env={"K": generate_key_pair().private_key})
-    options = {**BASE, "send": shop.send, "http": helix}
+    options = {**BASE, "for_user": "ada", "send": shop.send, "http": helix}
     call_with_consent(CALL, **{**options, "signer": signer})
     call_with_consent(CALL, **{**options, "signer": signer})
     assert chain_ids(shop.sent) == [None, [grant["id"]], [grant["id"]]]
@@ -715,7 +723,7 @@ def test_call_with_consent_keeps_a_store_for_a_signer_that_cannot_be_weakly_refe
     signer = SlotSigner(EnvSigner(did=AGENT, env_var="K", env={"K": generate_key_pair().private_key}))
     try:
         for _ in range(2):
-            assert call_with_consent(CALL, **{**BASE, "signer": signer, "send": shop.send, "http": helix}).status == "ok"
+            assert call_with_consent(CALL, **{**BASE, "for_user": "ada", "signer": signer, "send": shop.send, "http": helix}).status == "ok"
         assert chain_ids(shop.sent) == [None, [grant["id"]], [grant["id"]]]
     finally:
         consent_module._default_grants.pop(id(signer), None)
@@ -733,3 +741,271 @@ def test_default_http_is_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(requests, "get", fake_get)
     assert fetch_consent_result(f"{HELIX}/consent/abc")["status"] == "pending"
     assert seen["url"] == f"{HELIX}/v1/consent/requests/abc"
+
+
+# ── consent that starts at the service: the agent side ────────────────────────
+
+START = "https://shop.example/consent?start=start-0123456789abcdef"
+REF = "start-0123456789abcdef"
+CONSENT = {"helixUrl": HELIX, "ref": REF}
+CHALLENGES_ROUTE = f"POST {HELIX}/v1/consent/challenges"
+# The service's DID document names its Helix, as Helix writes it on every service's document.
+NAMED_DOCUMENT = {**SERVICE_DOCUMENT, "service": [{"id": "#helix", "type": consent_module.HELIX_ID_SERVICE_TYPE, "serviceEndpoint": f"{HELIX}/"}]}
+
+
+def resolve_named(did: str) -> Optional[Dict[str, Any]]:
+    return NAMED_DOCUMENT if did == SERVICE else None
+
+
+def at_shop(accepted: List[str], helix_consent: Any = CONSENT) -> Shop:
+    """A service whose challenge points at its own login and names its Helix."""
+    return Shop(accepted, authorization_url=START, helix_consent=helix_consent)
+
+
+def challenge_result(status: str, grant: Optional[Dict[str, Any]] = None) -> Response:
+    if status == "none":
+        return Response(404, {})
+    return result_of(status, grant)
+
+
+NAMED: Dict[str, Any] = {**BASE, "resolve_did": resolve_named}
+
+
+def test_checks_the_challenges_helix_against_the_services_did_document_never_the_agents_own() -> None:
+    assert verify_service_helix(SERVICE, HELIX, resolve_named) is None
+    # A did:web hosted on that Helix: its host is the Helix's (with its port; a default port is left out).
+    assert verify_service_helix("did:web:127.0.0.1%3A3580:services:s1", "http://127.0.0.1:3580/", lambda did: None) is None
+    assert verify_service_helix(SERVICE, "https://shop.example", lambda did: None) is None
+    assert verify_service_helix(SERVICE, "https://SHOP.example:443", lambda did: None) is None
+    assert verify_service_helix("did:web:%5B%3A%3A1%5D%3A8080", "http://[::1]:8080", lambda did: None) is None
+
+    # A resolver object with resolve(did), as the SDK's DID resolvers are.
+    class Resolver:
+        def resolve(self, did: str) -> Dict[str, Any]:
+            return {"didDocument": resolve_named(did)}
+
+    assert verify_service_helix(SERVICE, HELIX, Resolver()) is None
+
+    def down(did: str) -> Any:
+        raise RuntimeError("down")
+
+    for url, resolver in (
+        ("https://evil.example", resolve_named),
+        (HELIX, resolve_did),
+        ("not a url", resolve_named),
+        ("https://helix.example:99999", resolve_named),
+        (HELIX, down),
+    ):
+        with pytest.raises(ConsentFlowError) as error:
+            verify_service_helix(SERVICE, url, resolver)
+        assert error.value.reason == "helix_url_mismatch"
+    with pytest.raises(ConsentFlowError) as error:
+        verify_service_helix("did:key:z6Mk", HELIX, lambda did: {"service": [{"type": "HelixIdService", "serviceEndpoint": 42}]})
+    assert error.value.reason == "helix_url_mismatch" and error.value.http_status == 403
+
+
+def test_asks_helix_about_the_request_made_for_its_challenge_not_yet_pending_approved_or_a_refusal() -> None:
+    grant = hop()
+    answer = [Response(404, {})]
+    helix = FakeHelix({CHALLENGES_ROUTE: lambda body: answer[0]})
+    consent = {"helixUrl": f"{HELIX}/", "ref": REF}
+    assert find_challenge_consent(AGENT_SIGNER, SERVICE, consent, for_user="ada", http=helix) is None
+    claims = claims_of(helix.calls[0]["request"])
+    assert {k: claims[k] for k in ("iss", "aud", "serviceDid", "challengeRef")} == {"iss": AGENT, "aud": f"{HELIX}/v1/consent/challenges", "serviceDid": SERVICE, "challengeRef": REF}
+    assert read_jws_header(helix.calls[0]["request"])["typ"] == CONSENT_LOOKUP_TYP
+    answer[0] = result_of("approved", grant)
+    found = find_challenge_consent(AGENT_SIGNER, SERVICE, consent, for_user="ada", http=helix)
+    assert found is not None and found["status"] == "approved" and found["consentId"] == grant["id"]
+    # An answer that is not JSON reads as none yet.
+    answer[0] = Response(200, ValueError("not json"))
+    assert find_challenge_consent(AGENT_SIGNER, SERVICE, consent, for_user="ada", http=helix) is None
+    answer[0] = Response(400, {"error": {"code": "CONSENT_REQUEST_INVALID", "message": "no"}})
+    with pytest.raises(ConsentFlowError) as error:
+        find_challenge_consent(AGENT_SIGNER, SERVICE, consent, for_user="ada", http=helix)
+    assert error.value.reason == "consent_lookup_refused"
+
+
+def test_waits_for_the_decision_approved_after_login_a_decline_at_once_an_expiry_or_a_timeout() -> None:
+    grant = hop()
+    answers = [Response(404, {}), result_of("pending"), result_of("approved", grant)]
+    helix = FakeHelix({CHALLENGES_ROUTE: lambda body: answers.pop(0) if answers else Response(500, {})})
+    options: Dict[str, Any] = {"for_user": "ada", "interval_seconds": 0.001, "sleep": lambda seconds: None}
+    approved = await_challenge_consent(AGENT_SIGNER, SERVICE, CONSENT, http=helix, **options)
+    assert approved["consentId"] == grant["id"] and approved["helixUrl"] == HELIX and approved["hop"]["id"] == grant["id"]
+    for status in ("denied", "expired"):
+        refused = FakeHelix({CHALLENGES_ROUTE: lambda body, status=status: result_of(status)})  # type: ignore[misc]
+        with pytest.raises(ConsentFlowError) as error:
+            await_challenge_consent(AGENT_SIGNER, SERVICE, CONSENT, http=refused, **options)
+        assert error.value.reason == "consent_not_approved"
+    never = FakeHelix({CHALLENGES_ROUTE: lambda body: Response(404, {})})
+    with pytest.raises(ConsentFlowError) as error:
+        await_challenge_consent(AGENT_SIGNER, SERVICE, CONSENT, http=never, timeout_seconds=0, **options)
+    assert error.value.reason == "consent_timeout"
+
+
+def test_call_with_consent_runs_the_loop_for_a_challenge_that_starts_at_the_service_and_keeps_the_grant_per_person() -> None:
+    grant = hop()
+    shop = at_shop([grant["id"]])
+    approved = [False]
+    helix = FakeHelix({CHALLENGES_ROUTE: lambda body: result_of("approved", grant) if approved[0] else Response(404, {})})
+    grants = ConsentGrants()
+    prompts: List[ConsentPrompt] = []
+
+    def ask(prompt: ConsentPrompt) -> None:
+        prompts.append(prompt)
+        approved[0] = True
+
+    first = call_with_consent(CALL, **NAMED, send=shop.send, http=helix, grants=grants, for_user="ada", on_authorization_required=ask)
+    assert first.status == "ok" and first.grant is not None and first.grant["id"] == grant["id"]
+    assert [(prompt.authorization_url, prompt.helix_consent) for prompt in prompts] == [(START, CONSENT)]
+    # No lookup by the service's id for the user (the agent does not know it): only its own label, and its challenge.
+    assert all(call["url"].endswith(("/v1/consent/challenges", "/v1/consent/grants")) for call in helix.calls)
+    assert all("serviceUserId" not in claims_of(call["request"]) for call in helix.calls)
+    assert grants.get(ConsentGrantKey(SERVICE, "ada"))["id"] == grant["id"]
+    # The same person's next call carries it; another person is asked.
+    call_with_consent(CALL, **NAMED, send=shop.send, http=helix, grants=grants, for_user="ada")
+    assert chain_ids(shop.sent)[-1] == [grant["id"]]
+    approved[0] = False
+    other = call_with_consent(CALL, **NAMED, send=shop.send, http=helix, grants=grants, for_user="grace", wait_for_user=False)
+    assert isinstance(other, AuthorizationRequired) and other.helix_consent == CONSENT
+    # ``user`` is the earlier name of ``for_user``.
+    assert grants.pending(ConsentGrantKey(SERVICE, "grace")) is not None
+    assert call_with_consent(CALL, **NAMED, send=shop.send, http=helix, grants=grants, user="ada").status == "ok"
+
+
+def test_call_with_consent_without_waiting_returns_the_link_then_picks_the_grant_up_or_forgets_a_declined_link() -> None:
+    grant = hop()
+    shop = at_shop([grant["id"]])
+    answer = [Response(404, {})]
+    helix = FakeHelix({CHALLENGES_ROUTE: lambda body: answer[0]})
+    grants = ConsentGrants()
+    options = {**NAMED, "send": shop.send, "http": helix, "grants": grants, "for_user": "ada", "wait_for_user": False}
+    first = call_with_consent(CALL, **options)
+    assert isinstance(first, AuthorizationRequired) and first.authorization_url == START
+    # Not started at the service yet: the same link, the service is not asked again.
+    sent_before = len(shop.sent)
+    assert call_with_consent(CALL, **options).status == "authorization_required"
+    assert len(shop.sent) == sent_before
+    answer[0] = result_of("approved", grant)
+    later = call_with_consent(CALL, **options)
+    assert later.status == "ok" and later.grant is not None and later.grant["id"] == grant["id"]
+
+    declined = ConsentGrants()
+    answer[0] = Response(404, {})
+    call_with_consent(CALL, **{**options, "grants": declined})
+    answer[0] = result_of("denied")
+    assert call_with_consent(CALL, **{**options, "grants": declined}).status == "authorization_required"
+    # The declined link was forgotten and the service asked again.
+    assert declined.pending(ConsentGrantKey(SERVICE, "ada")) is not None
+    assert len([request for request in shop.sent if chain_of(request) is None]) == 3
+
+
+def test_call_with_consent_files_the_grant_under_the_agents_label_for_the_person_when_it_picks_it_up() -> None:
+    grant = hop()
+    shop = at_shop([grant["id"]])
+    helix = FakeHelix({GRANTS_ROUTE: lambda body: Response(200, {"grants": []}), CHALLENGES_ROUTE: lambda body: result_of("approved", grant)})
+    call_with_consent(CALL, **NAMED, send=shop.send, http=helix, grants=ConsentGrants(), for_user="traveller-ada")
+    lookups = [claims_of(call["request"]) for call in helix.calls if call["url"].endswith("/v1/consent/challenges")]
+    assert {k: lookups[-1][k] for k in ("serviceDid", "challengeRef", "forUser")} == {"serviceDid": SERVICE, "challengeRef": REF, "forUser": "traveller-ada"}
+
+
+def test_call_with_consent_after_a_restart_uses_the_grant_filed_under_the_same_label_never_another_or_an_unlabelled_one() -> None:
+    grant = hop()
+    shop = at_shop([grant["id"]])
+    filed_for = {"traveller-ada": [grant]}
+    helix = FakeHelix({
+        GRANTS_ROUTE: lambda body: Response(200, {"grants": filed_for.get(claims_of((body or {})["request"])["forUser"], [])}),
+        CHALLENGES_ROUTE: lambda body: Response(404, {}),
+    })
+    prompts: List[ConsentPrompt] = []
+    # A fresh cache: what a restarted agent has.
+    result = call_with_consent(CALL, **NAMED, send=shop.send, http=helix, grants=ConsentGrants(), for_user="traveller-ada", on_authorization_required=prompts.append)
+    assert result.status == "ok" and result.grant is not None and result.grant["id"] == grant["id"]
+    assert prompts == []
+    claims = claims_of(next(call for call in helix.calls if call["url"].endswith("/v1/consent/grants"))["request"])
+    assert {k: claims[k] for k in ("iss", "serviceDid", "forUser", "aud")} == {"iss": AGENT, "serviceDid": SERVICE, "forUser": "traveller-ada", "aud": f"{HELIX}/v1/consent/grants"}
+
+    # Another person's label: nothing filed for her, so she is asked.
+    other = call_with_consent(CALL, **NAMED, send=shop.send, http=helix, grants=ConsentGrants(), for_user="traveller-grace", wait_for_user=False)
+    assert other.status == "authorization_required"
+    # No label at all: refused before Helix is asked anything.
+    before = len(helix.calls)
+    with pytest.raises(ConsentFlowError) as refused:
+        call_with_consent(CALL, **NAMED, send=shop.send, http=helix, grants=ConsentGrants(), wait_for_user=False)
+    assert refused.value.reason == "for_user_required"
+    assert len(helix.calls) == before
+
+
+def test_call_with_consent_asks_the_user_when_the_filed_grant_does_not_cover_the_request_or_helix_cannot_be_asked() -> None:
+    narrow = hop(allowed=["orders:refund"])
+    shop = at_shop([])
+    helix = FakeHelix({GRANTS_ROUTE: lambda body: Response(200, {"grants": [narrow]}), CHALLENGES_ROUTE: lambda body: Response(404, {})})
+    assert call_with_consent(CALL, **NAMED, send=shop.send, http=helix, grants=ConsentGrants(), for_user="ada", wait_for_user=False).status == "authorization_required"
+    refusing = FakeHelix({GRANTS_ROUTE: lambda body: Response(500, {}), CHALLENGES_ROUTE: lambda body: Response(404, {})})
+    assert call_with_consent(CALL, **NAMED, send=shop.send, http=refusing, grants=ConsentGrants(), for_user="ada", wait_for_user=False).status == "authorization_required"
+
+
+def test_find_filed_consent_grants_keeps_only_grants_it_can_carry_and_passes_helixs_refusal_on() -> None:
+    grant = hop()
+    foreign = hop(target="did:web:other.example:services:x")
+    helix = FakeHelix({GRANTS_ROUTE: lambda body: Response(200, {"grants": [grant, foreign, "junk"]})})
+    assert [g["id"] for g in find_filed_consent_grants(f"{HELIX}/", AGENT_SIGNER, SERVICE, "ada", http=helix)] == [grant["id"]]
+    assert read_jws_header(helix.calls[0]["request"])["typ"] == CONSENT_LOOKUP_TYP
+    refused = FakeHelix({GRANTS_ROUTE: lambda body: Response(400, {"error": {"code": "CONSENT_REQUEST_INVALID"}})})
+    with pytest.raises(ConsentFlowError) as error:
+        find_filed_consent_grants(HELIX, AGENT_SIGNER, SERVICE, "ada", http=refused)
+    assert error.value.reason == "consent_lookup_refused"
+    empty = FakeHelix({GRANTS_ROUTE: lambda body: Response(200, {})})
+    assert find_filed_consent_grants(HELIX, AGENT_SIGNER, SERVICE, "ada", http=empty) == []
+
+
+def test_call_with_consent_refuses_a_challenge_whose_helix_the_services_did_document_does_not_name_before_asking_any_helix() -> None:
+    shop = at_shop([], {"helixUrl": "https://evil.example", "ref": REF})
+    helix = FakeHelix({})
+    with pytest.raises(ConsentFlowError) as error:
+        call_with_consent(CALL, for_user="ada", **NAMED, send=shop.send, http=helix, grants=ConsentGrants())
+    assert error.value.reason == "helix_url_mismatch"
+    assert helix.calls == []
+
+
+def test_call_with_consent_refuses_a_challenge_whose_helix_consent_is_not_one() -> None:
+    from helix_sdk.errors import NeedsAuthorizationError
+
+    for helix_consent in ("x", {"helixUrl": "ftp://h", "ref": REF}, {"helixUrl": "not a url", "ref": REF}, {"helixUrl": HELIX, "ref": "short"}, {"ref": REF}):
+        shop = at_shop([], helix_consent)
+        with pytest.raises(NeedsAuthorizationError) as error:
+            call_with_consent(CALL, for_user="ada", **NAMED, send=shop.send, http=FakeHelix({}), grants=ConsentGrants())
+        assert error.value.reason == "challenge_malformed"
+
+
+def test_call_with_consent_needs_the_label_once_the_service_asks_for_consent_and_user_counts_as_it() -> None:
+    grant = hop()
+    for label in ({}, {"for_user": ""}, {"user": ""}):
+        shop = at_shop([grant["id"]])
+        helix = FakeHelix({})
+        shown: List[Any] = []
+        with pytest.raises(ConsentFlowError) as refused:
+            call_with_consent(CALL, **label, **NAMED, send=shop.send, http=helix, grants=ConsentGrants(), on_authorization_required=shown.append)
+        assert (refused.value.reason, refused.value.http_status, str(refused.value)) == ("for_user_required", 400, consent_module.FOR_USER_REQUIRED_MESSAGE)
+        assert helix.calls == [] and shown == [] and len(shop.sent) == 1
+    # The earlier name is the label too.
+    shop = at_shop([grant["id"]])
+    helix = FakeHelix({GRANTS_ROUTE: lambda body: Response(200, {"grants": [grant]})})
+    assert call_with_consent(CALL, **NAMED, send=shop.send, http=helix, grants=ConsentGrants(), user="ada").status == "ok"
+    # A service that needs no consent: no label needed.
+    assert call_with_consent(CALL, **NAMED, send=lambda request: {"content": []}, http=helix, grants=ConsentGrants()).status == "ok"
+
+
+def test_the_lookups_that_start_or_wait_on_consent_need_the_label_and_send_nothing_without_one() -> None:
+    helix = FakeHelix({})
+    for refused_call in (
+        lambda: find_challenge_consent(AGENT_SIGNER, SERVICE, CONSENT, for_user=None, http=helix),  # type: ignore[arg-type]
+        lambda: await_challenge_consent(AGENT_SIGNER, SERVICE, CONSENT, for_user="", http=helix),
+        lambda: find_filed_consent_grants(HELIX, AGENT_SIGNER, SERVICE, "", http=helix),
+    ):
+        with pytest.raises(ConsentFlowError) as refused:
+            refused_call()
+        assert refused.value.reason == "for_user_required"
+    with pytest.raises(TypeError):
+        await_challenge_consent(AGENT_SIGNER, SERVICE, CONSENT, http=helix)  # type: ignore[call-arg]
+    assert helix.calls == []

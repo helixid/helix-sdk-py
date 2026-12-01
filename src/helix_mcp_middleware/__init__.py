@@ -286,6 +286,12 @@ from .helix_consent import __all__ as _helix_consent_all  # noqa: E402
 
 __all__ += _helix_consent_all
 
+# Consent that starts at the service: its own login, then Helix's page with a pass the service signed.
+from .service_login_consent import *  # noqa: E402,F401,F403
+from .service_login_consent import __all__ as _service_login_consent_all  # noqa: E402
+
+__all__ += _service_login_consent_all
+
 # KYA-OS session, replay store and server response proof (story L2-A).
 from .kyaos import *  # noqa: E402,F401,F403
 from .kyaos import __all__ as _kyaos_all  # noqa: E402
