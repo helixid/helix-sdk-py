@@ -6,6 +6,8 @@ outage an AuthorizationServerUnavailableError (a 503 at the host); anything else
 
 from __future__ import annotations
 
+import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
@@ -15,13 +17,13 @@ from helix_mcp_middleware import (
     MCPMiddlewareOptions,
     MemoryResumeTokenStore,
     NeedsAuthorizationOptions,
-    create_helix_consent,
     create_needs_authorization,
     helixid_mcp_middleware,
 )
 from helix_mcp_middleware.errors import AuthorizationServerUnavailableError, ToolScopeError
 from helix_mcp_middleware.metadata import to_http_error_response
 from helix_mcp_middleware.needs_authorization_guard import consent_failure_of
+from helix_sdk import consent as consent_api
 from helix_sdk.crypto.jws import EnvSigner
 from helix_sdk.errors import ConsentFlowError
 from helix_sdk.keys import generate_key_pair
@@ -46,12 +48,15 @@ class Answering:
 
 def gate_with(http: Any) -> Any:
     events: List[Dict[str, Any]] = []
-    consent = create_helix_consent(HELIX, SERVICE, SIGNER, 60, http=http)
+    # An authorization_url that asks Helix at challenge time: whatever it raises must map to a refusal or an outage.
+    def authorization_url(context: Any) -> str:
+        grant = consent_api.unsigned_root_grant(context.agent_did, SERVICE, context.scopes, datetime.fromtimestamp(time.time() + 60, timezone.utc))
+        return str(consent_api.create_consent_request(HELIX, SIGNER, "user-1", grant, http=http)["authorizationUrl"])
     gate = helixid_mcp_middleware(
         MCPMiddlewareOptions(
             validate_oauth_token=lambda token: {"sub": "user-1", "scopes": ["orders:read"]},
             tool_scopes={"refund_order": ["orders:admin"]},
-            needs_authorization=create_needs_authorization(NeedsAuthorizationOptions(authorization_url=consent.authorization_url, store=MemoryResumeTokenStore())),
+            needs_authorization=create_needs_authorization(NeedsAuthorizationOptions(authorization_url=authorization_url, store=MemoryResumeTokenStore())),
             audit_sink=events.append,
         )
     )

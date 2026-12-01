@@ -115,6 +115,7 @@ def create_order_app(
     revocation_webhook: Optional[Tuple[str, Callable[[Any, Any, Any], Any]]] = None,
     well_known: Optional[WellKnownMcp] = None,
     downstream: Optional[DownstreamOptions] = None,
+    consent_login: Optional[Any] = None,
 ) -> Any:
     """An ASGI app. `resource` is this server's MCP endpoint URL (MCP is
     served at its path); `auth` is everything except the scopes, which this
@@ -193,6 +194,11 @@ def create_order_app(
                 await revocation_webhook[1](scope, receive, send)
                 return
             if served_identity is not None and await served_identity.handle(scope, receive, send):
+                return
+            # This service's consent page and its login, where consent starts (see consent_login.py).
+            if consent_login is not None and scope["path"] in ("/consent", "/consent/login"):
+                if not await consent_login.handle(scope, receive, send):
+                    await JSONResponse({"error": "not_found"}, status_code=404)(scope, receive, send)
                 return
             if scope["path"] not in (mcp_path, urlsplit(gate.metadata_url).path):
                 await JSONResponse({"error": "not_found"}, status_code=404)(scope, receive, send)

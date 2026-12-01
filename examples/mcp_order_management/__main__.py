@@ -111,13 +111,14 @@ Configuration (environment), the same as the JS sample:
                         demo_authorizer.py); outside it every retry is refused until a verifier
                         (stories F-2, L3-H) is wired in. Optional:
   KYAOS_RESUME_TTL_SECONDS  resume-token lifetime (default 600)
-  KYAOS_HELIX_CONSENT_URL KYA-OS (story L3-H): Helix's API base. The challenge's consent page becomes
-                          Helix's, where the user's own did:key signs the root hop; a retry's credential is
-                          verified in full by the local verifier. Needs SERVICE_DID and SERVICE_SIGNING_KEY.
+  KYAOS_HELIX_CONSENT_URL KYA-OS (story L3-H): Helix's API base. The challenge's consent page is this
+                          server's own /consent: it logs the user in, then sends them to Helix's page with a
+                          pass it signed, where the user's own did:key signs the root hop; a retry's credential
+                          is verified in full by the local verifier. Needs SERVICE_DID, SERVICE_SIGNING_KEY and
+                          KYAOS_CONSENT_USERS (the users /consent logs in, name:password,...; demo accounts).
                           Optional: KYAOS_CONSENT_WINDOW_SECONDS (the longest the user may allow, default
                           86400; the user chooses this or less on the page, and the grant is never
-                          renewed), KYAOS_CONSENT_USER (one-user demo), KYAOS_CONSENT_SERVICE_NAME (the
-                          page's branding)
+                          renewed), KYAOS_CONSENT_SERVICE_NAME (the pages' branding)
   AUDIT_LOG_FILE        append every audit event as one JSON line to this file, next to (or instead
                         of) the HelixID audit sink; for local runs and the e2e suite
   WELL_KNOWN_MCP        KYA-OS discovery (story L1-D): GET /.well-known/mcp is served whenever SERVICE_DID
@@ -183,6 +184,7 @@ from .downstream import FORWARD_TOOL, DownstreamOptions
 from .levels import LEVEL_VARIABLES, describe_level_settings, read_level_settings
 from .demo_authorizer import demo_retry_authorizer
 from .consent_env import consent_from_settings, describe_consent, read_consent_settings, require_consent_for
+from .consent_login import ConsentLogin
 from .orders import TOOL_SCOPES
 
 L3C_SETTINGS = (
@@ -593,9 +595,13 @@ def needs_authorization_from_env(
     demo: bool,
     audit_sink: Optional[Callable[[Dict[str, Any]], Any]],
     verifier_of: Callable[[], Any] = lambda: None,
+    login_url: Optional[str] = None,
+    consent_login: Optional[Dict[str, Any]] = None,
 ) -> Optional[NeedsAuthorization]:
     """The L3-E layer from KYAOS_AUTHORIZATION_URL (or story L3-H's KYAOS_HELIX_CONSENT_URL) and
-    KYAOS_RESUME_TTL_SECONDS, or None when it is off."""
+    KYAOS_RESUME_TTL_SECONDS, or None when it is off. With Helix consent, the challenge points at ``login_url``
+    (this server's /consent; default from MCP_RESOURCE) and ``consent_login``, when given, receives the login page
+    that serves it (``consent_login["page"]``)."""
     authorization_url = env.get("KYAOS_AUTHORIZATION_URL")
     try:
         consent = read_consent_settings(env)
@@ -606,7 +612,15 @@ def needs_authorization_from_env(
             fail("set KYAOS_AUTHORIZATION_URL or KYAOS_HELIX_CONSENT_URL, not both")
         if not service_did:
             fail("KYAOS_HELIX_CONSENT_URL needs SERVICE_DID (the consent request is for this service)")
-        url_of, authorizer = consent_from_settings(consent, service_did, EnvSigner(did=service_did, env_var="SERVICE_SIGNING_KEY", env=env), verifier_of)
+        if login_url is None:
+            resource = urlsplit(env.get("MCP_RESOURCE") or "http://localhost/mcp")
+            login_url = f"{env.get('KYAOS_PUBLIC_ORIGIN') or f'{resource.scheme}://{resource.netloc}'}/consent"
+        # The challenge sends the user to this server's own /consent first: it logs them in, then hands them to Helix.
+        url_of, authorizer, start = consent_from_settings(
+            consent, service_did, EnvSigner(did=service_did, env_var="SERVICE_SIGNING_KEY", env=env), verifier_of, login_url
+        )
+        if consent_login is not None:
+            consent_login["page"] = ConsentLogin(consent.users, start, consent.service_name)
         return create_needs_authorization(
             NeedsAuthorizationOptions(
                 authorization_url=url_of,
@@ -798,7 +812,12 @@ def main() -> None:
 
     downstream = downstream_from_env(env, service_did, audit)
     identity = identity_from_env(env, resource, service_did)
-    auth.needs_authorization = needs_authorization_from_env(env, service_did, demo, auth.audit_sink, lambda: auth.verifier)
+    consent_login: Dict[str, Any] = {}
+    auth.needs_authorization = needs_authorization_from_env(
+        env, service_did, demo, auth.audit_sink, lambda: auth.verifier,
+        login_url=f"{env.get('KYAOS_PUBLIC_ORIGIN') or f'{urlsplit(resource).scheme}://{urlsplit(resource).netloc}'}/consent",
+        consent_login=consent_login,
+    )
     well_known, well_known_off = well_known_from_env(env, resource, service_did, kyaos)
     try:
         app = create_order_app(
@@ -812,6 +831,7 @@ def main() -> None:
             revocation_webhook=(webhook_path, signals.asgi_webhook()) if signals is not None and webhook_path else None,
             well_known=well_known,
             downstream=downstream,
+            consent_login=consent_login.get("page"),
         )
     except ValueError as error:
         fail(str(error))

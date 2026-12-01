@@ -1,28 +1,30 @@
 # Copyright 2026 DgVerse LLP
 # Licensed under the Apache License, Version 2.0
-"""Story L3-H from the environment (parity with the JS sample's consent-env.ts): ``KYAOS_HELIX_CONSENT_URL``
-(Helix's API base) turns the challenge's consent page into Helix's, where the user's own did:key signs the
-grant; ``KYAOS_CONSENT_WINDOW_SECONDS`` (the longest the user may allow, default one day; the user chooses this
-or less on the page), ``KYAOS_CONSENT_USER`` (the service user when the caller carries no OAuth subject: a
-one-user demo) and ``KYAOS_CONSENT_SERVICE_NAME`` (the page's branding)."""
+"""Consent from the environment (parity with the JS sample's consent-env.ts): ``KYAOS_HELIX_CONSENT_URL``
+(Helix's API base) turns consent on: the challenge points at this service's own ``/consent`` page, which logs the
+user in and then sends them to Helix's page with a pass it signed, where the user's own did:key signs the grant.
+``KYAOS_CONSENT_USERS`` (required: the users that page logs in, ``name:password,...``, demo accounts),
+``KYAOS_CONSENT_WINDOW_SECONDS`` (the longest the user may allow, default one day; the user chooses this or less on
+the page) and ``KYAOS_CONSENT_SERVICE_NAME`` (the pages' branding)."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
-from helix_mcp_middleware import ChallengeInput, RetryAuthorization, RetryAuthorizer, RetryAuthorizerInput, consent_retry_authorizer, create_helix_consent
+from helix_mcp_middleware import RetryAuthorization, RetryAuthorizer, RetryAuthorizerInput, consent_retry_authorizer, create_service_login_consent
 from helix_sdk.crypto.jws import Signer
 
-CONSENT_VARIABLES = ("KYAOS_HELIX_CONSENT_URL", "KYAOS_CONSENT_WINDOW_SECONDS", "KYAOS_CONSENT_USER", "KYAOS_CONSENT_SERVICE_NAME")
+CONSENT_VARIABLES = ("KYAOS_HELIX_CONSENT_URL", "KYAOS_CONSENT_WINDOW_SECONDS", "KYAOS_CONSENT_USERS", "KYAOS_CONSENT_SERVICE_NAME")
 
 
 @dataclass(frozen=True)
 class ConsentSettings:
     helix_url: str
     window_seconds: int = 86_400
-    demo_user: Optional[str] = None
+    #: The users this sample logs in on its consent page (username -> password): demo accounts only.
+    users: Dict[str, str] = field(default_factory=dict)
     service_name: Optional[str] = None
 
 
@@ -51,25 +53,34 @@ def read_consent_settings(env: Mapping[str, str]) -> Optional[ConsentSettings]:
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise ValueError(f"KYAOS_HELIX_CONSENT_URL: {helix_url} is not an http(s) URL")
     window = _seconds(env, "KYAOS_CONSENT_WINDOW_SECONDS")
+    users: Dict[str, str] = {}
+    for entry in [item.strip() for item in (env.get("KYAOS_CONSENT_USERS") or "").split(",") if item.strip()]:
+        at = entry.find(":")
+        if at < 1 or at == len(entry) - 1:
+            raise ValueError(f"KYAOS_CONSENT_USERS: {entry} is not name:password")
+        users[entry[:at]] = entry[at + 1 :]
+    if not users:
+        raise ValueError("KYAOS_HELIX_CONSENT_URL needs KYAOS_CONSENT_USERS: consent starts with this service logging its user in")
     return ConsentSettings(
         helix_url=helix_url.rstrip("/"),
         window_seconds=window if window is not None else 86_400,
-        demo_user=(env.get("KYAOS_CONSENT_USER") or "").strip() or None,
+        users=users,
         service_name=(env.get("KYAOS_CONSENT_SERVICE_NAME") or "").strip() or None,
     )
 
 
 def consent_from_settings(
-    settings: ConsentSettings, service_did: str, signer: Signer, verifier_of: Callable[[], Any], http: Any = None
-) -> Tuple[Callable[..., str], RetryAuthorizer]:
-    """The challenge's consent page and retry authorizer over Helix; the verifier is read when a retry arrives."""
-    consent = create_helix_consent(
+    settings: ConsentSettings, service_did: str, signer: Signer, verifier_of: Callable[[], Any], login_url: str, http: Any = None
+) -> Tuple[Callable[..., str], RetryAuthorizer, Callable[[str, str], str]]:
+    """The challenge's consent page (this service's own, ``login_url``), the retry authorizer, and the step after
+    the login (``start``: the Helix page with the pass); the verifier is read when a retry arrives."""
+    consent = create_service_login_consent(
         settings.helix_url,
         service_did,
         signer,
         settings.window_seconds,
+        login_url,
         display={"serviceName": settings.service_name} if settings.service_name else None,
-        service_user_of=lambda details: details.oauth_subject or settings.demo_user,
         http=http,
     )
 
@@ -79,14 +90,17 @@ def consent_from_settings(
             raise ValueError("no local verifier: the retry cannot be verified here")
         return consent_retry_authorizer(verifier)(details)
 
-    return consent.authorization_url, authorize
+    def start(start_id: str, username: str) -> str:
+        return consent.start(start_id, username).url
+
+    return consent.authorization_url, authorize, start
 
 
 def describe_consent(settings: Optional[ConsentSettings]) -> str:
     if settings is None:
         return "off (set KYAOS_HELIX_CONSENT_URL)"
-    user = "" if settings.demo_user is None else f", demo user {settings.demo_user}"
-    return f"Helix {settings.helix_url}, window {settings.window_seconds} s{user}"
+    count = len(settings.users)
+    return f"Helix {settings.helix_url}, window {settings.window_seconds} s, sign-in at /consent for {count} demo user{'' if count == 1 else 's'}"
 
 
 def require_consent_for(tools: Optional[Mapping[str, Any]], tool_names: Any) -> dict:
@@ -99,4 +113,4 @@ def require_consent_for(tools: Optional[Mapping[str, Any]], tool_names: Any) -> 
     return result
 
 
-__all__ = ["CONSENT_VARIABLES", "ConsentSettings", "consent_from_settings", "describe_consent", "read_consent_settings", "require_consent_for", "ChallengeInput"]
+__all__ = ["CONSENT_VARIABLES", "ConsentSettings", "consent_from_settings", "describe_consent", "read_consent_settings", "require_consent_for"]
