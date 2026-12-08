@@ -1,5 +1,21 @@
 # Changelog
 
+## [6.0.0](https://github.com/helixid/helix-sdk-py/compare/helixid-sdk-py-v5.0.0...helixid-sdk-py-v6.0.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* remove the helix activate command
+
+### Features
+
+* remove the helix activate command ([e118e40](https://github.com/helixid/helix-sdk-py/commit/e118e4092a525b9ecbe9e144ea139f7639f6f1d8))
+
+
+### Bug Fixes
+
+* helix init words "Check now" as the JS command does ([d557cc3](https://github.com/helixid/helix-sdk-py/commit/d557cc3046b0e1b754ad1fb92dd8a63f756b27b6))
+
 ## [5.0.0](https://github.com/helixid/helix-sdk-py/compare/helixid-sdk-py-v4.0.0...helixid-sdk-py-v5.0.0) (2026-12-01)
 
 
