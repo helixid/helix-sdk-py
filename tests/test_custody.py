@@ -524,24 +524,28 @@ def test_activation_rewrites_card_json_with_the_card_helix_returns(tmp_path: Pat
     assert (active.status, active.card_updated) == ("active", True)
     assert json.loads((tmp_path / "card.json").read_text()) == carded
 
-    # The command line says where to republish it, and --json carries the flag.
+    # helix init says where to republish it when the documents already resolve, and --json carries the flag.
     import helix_sdk.custody as custody_module
 
+    def published(out_dir: Path) -> Any:
+        # What the owner's domain serves: the documents helix init has just written there.
+        return lambda did, fetch_json=None: type(
+            "R", (), {"did_document": json.loads((out_dir / "did.json").read_text(encoding="utf-8")), "card": json.loads((out_dir / "card.json").read_text(encoding="utf-8"))}
+        )()
+
     out_dir = tmp_path / "cli"
-    cli_api = init_api(did, "own", origin, "pending_resolution", activated_card=carded)
-    monkeypatch.setattr(custody_module, "_requests_call", cli_api)
-    code, _, _ = _run("init", "--token", "enroll:t", "--out", str(out_dir), "--api-url", "https://h", "--did", did, "--no-activate")
+    monkeypatch.setattr(custody_module, "_requests_call", init_api(did, "own", origin, "pending_resolution", activated_card=carded))
+    monkeypatch.setattr(custody_module, "resolve_entity_card", published(out_dir))
+    code, out, _ = _run("init", "--token", "enroll:t", "--out", str(out_dir), "--api-url", "https://h", "--did", did)
     assert code == 0
-    documents = json.loads((out_dir / "did.json").read_text(encoding="utf-8"))
-    card = json.loads((out_dir / "card.json").read_text(encoding="utf-8"))
-    monkeypatch.setattr(custody_module, "resolve_entity_card", lambda did, fetch_json=None: type("R", (), {"did_document": documents, "card": card})())
-    code, out, _ = _run("activate", "--token", "enroll:t", "--out", str(out_dir), "--api-url", "https://h")
-    assert code == 0
-    assert out == f"\u2713 Agent active: {did}\n\ncard.json now carries the attestations Helix issued; republish it:\n  {out_dir / 'card.json'}  ->  {origin}/card.json\n"
-    # --json carries the flag; card.json is back to the enrollment card, so the activation changes it again.
-    (out_dir / "card.json").write_text(json.dumps(card), encoding="utf-8")
-    code, out, _ = _run("activate", "--token", "enroll:t", "--out", str(out_dir), "--api-url", "https://h", "--json")
-    assert json.loads(out)["cardUpdated"] is True
+    assert out.startswith(f"\u2713 Agent enrolled and active: {did}\n")
+    assert f"\ncard.json now carries the attestations Helix issued; republish it:\n  {out_dir / 'card.json'}  ->  {origin}/card.json\n" in out
+    assert json.loads((out_dir / "card.json").read_text(encoding="utf-8")) == carded
+    json_dir = tmp_path / "cli-json"
+    monkeypatch.setattr(custody_module, "_requests_call", init_api(did, "own", origin, "pending_resolution", activated_card=carded))
+    monkeypatch.setattr(custody_module, "resolve_entity_card", published(json_dir))
+    code, out, _ = _run("init", "--token", "enroll:t", "--out", str(json_dir), "--api-url", "https://h", "--did", did, "--json")
+    assert (code, json.loads(out)["status"], json.loads(out)["cardUpdated"]) == (0, "active", True)
 
 
 def test_check_own_hosting_against_the_registered_key() -> None:
@@ -729,7 +733,7 @@ def test_cli_init_on_helix_hosting_reports_like_the_js_cli(tmp_path: Path, monke
     }
 
 
-def test_cli_own_hosting_pending_then_activate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_own_hosting_pending_points_to_check_now(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import helix_sdk.custody as custody_module
 
     did = "did:web:owner.example:agents:bot"
@@ -746,33 +750,19 @@ def test_cli_own_hosting_pending_then_activate(tmp_path: Path, monkeypatch: pyte
     assert "(not resolving yet: not published)" in out
     # Next steps come before what to publish, as the JS command prints them.
     assert out.index("Next steps:") < out.index("Publish the two documents on your domain:")
-    assert f"To check now: helix activate --token <token> --out {tmp_path / 'b'}" in out
-
-    code, out, _ = _run("activate", "--token", "enroll:t", "--out", str(tmp_path / "b"), "--api-url", "https://h")
-    assert (code, out) == (0, "\u26a0 Not active yet: not published\n")
+    # The manual check is the console's "Check now" on the agent; there is no helix activate.
+    assert out.endswith("To check now: open the agent in the console and choose Check now.\n")
+    assert "helix activate" not in out
     assert not any(call["url"].endswith("/activate") for call in own.calls)
 
-    documents = json.loads((tmp_path / "b" / "did.json").read_text(encoding="utf-8"))
-    card = json.loads((tmp_path / "b" / "card.json").read_text(encoding="utf-8"))
-    monkeypatch.setattr(custody_module, "resolve_entity_card", lambda did, fetch_json=None: type("R", (), {"did_document": documents, "card": card})())
-    code, out, _ = _run("activate", "--token", "enroll:t", "--out", str(tmp_path / "b"), "--api-url", "https://h")
-    assert (code, out) == (0, f"\u2713 Agent active: {did}\n")
-    code, out, _ = _run("activate", "--token", "enroll:t", "--out", str(tmp_path / "b"), "--api-url", "https://h", "--json")
-    assert json.loads(out)["status"] == "active"
-
-    monkeypatch.setattr(custody_module, "resolve_entity_card", lambda did, fetch_json=None: (_ for _ in ()).throw(RuntimeError("x")))
     code, out, _ = _run("init", "--token", "enroll:t", "--out", str(tmp_path / "n"), "--api-url", "https://h", "--no-activate", "--kid", "key-1", "--env-var", "HELIX_SIGNING_KEY")
     assert code == 0 and "not resolving yet" not in out
-    code, out, _ = _run("activate", "--token", "enroll:t", "--out", str(tmp_path / "n"), "--api-url", "https://h")
-    assert out == "\u26a0 Not active yet: x\n"
+    assert "To check now: open the agent in the console and choose Check now." in out
 
 
-def test_cli_activate_with_no_reason_and_failures_exit_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_init_failure_exits_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import helix_sdk.custody as custody_module
 
-    pending = custody_module.HelixInitResult(did=DID, kid=f"{DID}#key-1", did_hosting="own", status="pending_resolution", label="custody: self", public_key_jwk={}, env_var="V", files={}, did_document_url="", card_url="")
-    monkeypatch.setattr(custody_module, "activate_agent", lambda *a, **k: pending)
-    assert _run("activate", "--token", "t", "--out", str(tmp_path), "--api-url", "https://h")[1] == "\u26a0 Not active yet: the documents do not resolve from your domain\n"
     monkeypatch.setattr(custody_module, "_requests_call", FakeApi({}))
     code, out, err = _run("init", "--token", "enroll:t", "--out", str(tmp_path / "e"), "--api-url", "https://h")
     assert (code, out) == (1, "")
@@ -826,9 +816,17 @@ def test_the_command_is_named_helix_as_in_helix_sdk_js(capsys: pytest.CaptureFix
     with pytest.raises(SystemExit):
         main(["--help"])
     assert capsys.readouterr().out.startswith("usage: helix ")
+
+
+def test_helix_activate_is_an_unknown_command(capsys: pytest.CaptureFixture) -> None:
+    """Removed: Helix checks in the background, and the console's "Check now" (or activate_agent) checks at once."""
+    with pytest.raises(SystemExit) as exited:
+        main(["activate", "--token", "enroll:t", "--out", "out"])
+    assert exited.value.code == 2
+    assert "invalid choice: 'activate'" in capsys.readouterr().err
     with pytest.raises(SystemExit):
-        main(["activate", "--help"])
-    assert "the enrollment token helix init used" in capsys.readouterr().out
+        main(["--help"])
+    assert "activate" not in capsys.readouterr().out
 
 
 def test_parity_helpers_and_exports() -> None:

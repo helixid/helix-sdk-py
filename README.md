@@ -538,8 +538,8 @@ by `helix-sdk-js`'s `cli` package -- the CLI has a single canonical
 implementation rather than one per SDK language.
 
 The one exception is custody: this package installs a `helix` command with
-`helix init`, `helix activate` and `helix custody take` (`take` alone also
-works; or `python -m helix_sdk.custody`). They do and print what the
+`helix init` and `helix custody take` (`take` alone also works; or
+`python -m helix_sdk.custody`). They do and print what the
 helix-sdk-js commands of the same names do, with the same options, for
 Python-only hosts. `init` and `custody take` end with what to do next: which
 file is secret and the one line that loads it. `--json` prints the result as
@@ -548,9 +548,11 @@ when the command ran, an agent still waiting for its documents included, and
 1 with the error on stderr. The same steps are functions: `helix_init`,
 `activate_agent`, `change_to_self_custody`.
 
-With own hosting you do not have to run `activate`: Helix re-checks an agent
-waiting for its documents in the background and activates it once they are
-live.
+With own hosting, Helix re-checks an agent waiting for its documents in the
+background and activates it once they are live. To check at once, open the
+agent in the console and choose "Check now". From code, `activate_agent` asks
+Helix to check the published documents and activate the agent, the same as
+"Check now". There is no `helix activate` command.
 
 A self-custody agent's key is generated on its host and never sent. A
 custodial agent signs through `HelixCustodialSigner`, which calls the Helix
