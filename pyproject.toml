@@ -52,7 +52,7 @@ all = [
 ]
 
 [project.scripts]
-# helix init|activate|custody take, the same command as helix-sdk-js's CLI
+# helix init|custody take, the same command as helix-sdk-js's CLI
 helix = "helix_sdk.custody:main"
 
 [project.urls]

@@ -25,11 +25,13 @@ Every request body passes :func:`assert_no_private_material` before it is
 sent (self-custody invariant). The proof messages are the bytes helix-core
 checks (``fixtures/kya-os-helix/custody.json``).
 
-Command line: ``helix init|activate|custody take`` (``take`` alone also
-works; or ``python -m helix_sdk.custody``), the same command, subcommands and
-report as helix-sdk-js's ``helix``; ``--json`` prints the result as JSON
-instead. ``init`` and ``custody take`` end with what to do next with
-``signing-key.env``.
+Command line: ``helix init|custody take`` (``take`` alone also works; or
+``python -m helix_sdk.custody``), the same command, subcommands and report as
+helix-sdk-js's ``helix``; ``--json`` prints the result as JSON instead.
+``init`` and ``custody take`` end with what to do next with
+``signing-key.env``. There is no ``activate`` command: an own-hosted agent
+waiting for its documents is activated by Helix's background check, or at
+once with the console's "Check now" (:func:`activate_agent` from code).
 """
 
 from __future__ import annotations
@@ -677,7 +679,12 @@ def activate_agent(
     http: Optional[HttpCall] = None,
     fetch_json: Optional[FetchJson] = None,
 ) -> HelixInitResult:
-    """``helix activate``: once ``did.json`` and ``card.json`` are published on the owner's domain."""
+    """Ask Helix to check the published documents and activate the agent.
+
+    Once ``did.json`` and ``card.json`` are published on the owner's domain:
+    the same check as the console's "Check now" (``POST
+    /v1/agents/:did/activate``), from the directory ``helix init`` wrote.
+    """
     files = _files(Path(out_dir))
     summary = json.loads(Path(files["summary"]).read_text(encoding="utf-8"))
     result = HelixInitResult(
@@ -848,7 +855,7 @@ def _init_json(result: HelixInitResult) -> Dict[str, Any]:
     }
 
 
-def _print_init(result: HelixInitResult, out_dir: str, out: TextIO) -> None:
+def _print_init(result: HelixInitResult, out: TextIO) -> None:
     """What ``helix init`` prints (helix-sdk-js cli/src/commands/init.ts)."""
     if result.status == "active":
         out.write(f"\u2713 Agent enrolled and active: {result.did}\n")
@@ -864,16 +871,7 @@ def _print_init(result: HelixInitResult, out_dir: str, out: TextIO) -> None:
         if result.resolution and not result.resolution.get("ok"):
             out.write(f"  (not resolving yet: {result.resolution.get('reason')})\n")
         out.write("Helix activates the agent once both resolve: it checks in the background, and in the console when the agent is open.\n")
-        out.write(f"To check now: helix activate --token <token> --out {out_dir}\n")
-
-
-def _print_activate(result: HelixInitResult, out: TextIO) -> None:
-    if result.status == "active":
-        out.write(f"\u2713 Agent active: {result.did}\n")
-    else:
-        reason = (result.resolution or {}).get("reason") or "the documents do not resolve from your domain"
-        out.write(f"\u26a0 Not active yet: {reason}\n")
-    _print_republish(result, out)
+        out.write('To check now: open the agent in the console and choose "Check now".\n')
 
 
 def _print_republish(result: HelixInitResult, out: TextIO) -> None:
@@ -910,7 +908,7 @@ def _take_arguments(take: argparse.ArgumentParser, default_api: str) -> None:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="helix", description="HelixID custody commands: init, activate, custody take")
+    parser = argparse.ArgumentParser(prog="helix", description="HelixID custody commands: init, custody take")
     default_api = os.environ.get("HELIX_API_URL") or os.environ.get("API_BASE_URL") or "http://localhost:3000"
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("init", help="self-custody onboarding: generate the agent key here, register only its public half, write did.json and card.json")
@@ -922,11 +920,6 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument("--no-activate", action="store_true", help="own hosting: do not check resolution or activate yet")
     init.add_argument("--env-var", default=DEFAULT_SIGNING_KEY_ENV_VAR, help="variable name signing-key.env sets")
     init.add_argument("--json", action="store_true", help="print the result as JSON")
-    act = sub.add_parser("activate", help="own hosting: check the published documents resolve from your domain, then activate the agent")
-    act.add_argument("--token", required=True, help="the enrollment token helix init used")
-    act.add_argument("--out", required=True, help="the directory helix init wrote")
-    act.add_argument("--api-url", default=default_api, help="Helix API base URL")
-    act.add_argument("--json", action="store_true", help="print the result as JSON")
     custody = sub.add_parser("custody", help="custody commands")
     custody_sub = custody.add_subparsers(dest="custody_command", required=True)
     _take_arguments(custody_sub.add_parser("take", help="change a custodial agent, service or owner to self-custody (a key rotation; the new key is generated here)"), default_api)
@@ -935,8 +928,8 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None, out: Optional[TextIO] = None, err: Optional[TextIO] = None) -> int:
-    """``helix init|activate|custody take``: what helix-sdk-js's
-    ``helix init|activate|custody take`` do and print. Exit 0 when the
+    """``helix init|custody take``: what helix-sdk-js's
+    ``helix init|custody take`` do and print. Exit 0 when the
     command ran (an agent still waiting for its documents included), 1 with
     the error on stderr when it failed."""
     args = _parser().parse_args(argv)
@@ -948,13 +941,7 @@ def main(argv: Optional[List[str]] = None, out: Optional[TextIO] = None, err: Op
             if args.json:
                 stdout.write(json.dumps(_init_json(result), indent=2) + "\n")
             else:
-                _print_init(result, args.out, stdout)
-        elif args.command == "activate":
-            result = activate_agent(args.api_url, args.token, args.out)
-            if args.json:
-                stdout.write(json.dumps(_init_json(result), indent=2) + "\n")
-            else:
-                _print_activate(result, stdout)
+                _print_init(result, stdout)
         else:
             client = HelixCustodyClient(args.api_url, admin_api_key=args.admin_key, api_key=args.api_key)
             changed = change_to_self_custody(client, args.did, args.out, subject=args.subject, overlap_seconds=args.overlap)
