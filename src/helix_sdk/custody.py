@@ -871,7 +871,7 @@ def _print_init(result: HelixInitResult, out: TextIO) -> None:
         if result.resolution and not result.resolution.get("ok"):
             out.write(f"  (not resolving yet: {result.resolution.get('reason')})\n")
         out.write("Helix activates the agent once both resolve: it checks in the background, and in the console when the agent is open.\n")
-        out.write("To check now: open the agent in the console and choose Check now.\n")
+        out.write('To check now: open the agent in the console and choose "Check now".\n')
 
 
 def _print_republish(result: HelixInitResult, out: TextIO) -> None:

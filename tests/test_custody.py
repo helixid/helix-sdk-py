@@ -751,13 +751,13 @@ def test_cli_own_hosting_pending_points_to_check_now(tmp_path: Path, monkeypatch
     # Next steps come before what to publish, as the JS command prints them.
     assert out.index("Next steps:") < out.index("Publish the two documents on your domain:")
     # The manual check is the console's "Check now" on the agent; there is no helix activate.
-    assert out.endswith("To check now: open the agent in the console and choose Check now.\n")
+    assert out.endswith('To check now: open the agent in the console and choose "Check now".\n')
     assert "helix activate" not in out
     assert not any(call["url"].endswith("/activate") for call in own.calls)
 
     code, out, _ = _run("init", "--token", "enroll:t", "--out", str(tmp_path / "n"), "--api-url", "https://h", "--no-activate", "--kid", "key-1", "--env-var", "HELIX_SIGNING_KEY")
     assert code == 0 and "not resolving yet" not in out
-    assert "To check now: open the agent in the console and choose Check now." in out
+    assert 'To check now: open the agent in the console and choose "Check now".' in out
 
 
 def test_cli_init_failure_exits_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
