@@ -28,6 +28,8 @@ checks (``fixtures/kya-os-helix/custody.json``).
 Command line: ``helix init|custody take`` (``take`` alone also works; or
 ``python -m helix_sdk.custody``), the same command, subcommands and report as
 helix-sdk-js's ``helix``; ``--json`` prints the result as JSON instead.
+``helix connect`` and ``helix connections list|disconnect`` are in
+:mod:`helix_sdk.connect_cli`.
 ``init`` and ``custody take`` end with what to do next with
 ``signing-key.env``. There is no ``activate`` command: an own-hosted agent
 waiting for its documents is activated by Helix's background check, or at
@@ -908,7 +910,9 @@ def _take_arguments(take: argparse.ArgumentParser, default_api: str) -> None:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="helix", description="HelixID custody commands: init, custody take")
+    from .connect_cli import add_connection_commands
+
+    parser = argparse.ArgumentParser(prog="helix", description="HelixID commands: init, custody take, connect, connections list|disconnect")
     default_api = os.environ.get("HELIX_API_URL") or os.environ.get("API_BASE_URL") or "http://localhost:3000"
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("init", help="self-custody onboarding: generate the agent key here, register only its public half, write did.json and card.json")
@@ -924,17 +928,22 @@ def _parser() -> argparse.ArgumentParser:
     custody_sub = custody.add_subparsers(dest="custody_command", required=True)
     _take_arguments(custody_sub.add_parser("take", help="change a custodial agent, service or owner to self-custody (a key rotation; the new key is generated here)"), default_api)
     _take_arguments(sub.add_parser("take", help="same as custody take"), default_api)
+    add_connection_commands(sub)
     return parser
 
 
 def main(argv: Optional[List[str]] = None, out: Optional[TextIO] = None, err: Optional[TextIO] = None) -> int:
-    """``helix init|custody take``: what helix-sdk-js's
-    ``helix init|custody take`` do and print. Exit 0 when the
+    """``helix init|custody take|connect|connections``: what helix-sdk-js's
+    commands of the same names do and print. Exit 0 when the
     command ran (an agent still waiting for its documents included), 1 with
     the error on stderr when it failed."""
     args = _parser().parse_args(argv)
     stdout = out or sys.stdout
     stderr = err or sys.stderr
+    if args.command in ("connect", "connections"):
+        from .connect_cli import run_connection_command
+
+        return run_connection_command(args, stdout, stderr)
     try:
         if args.command == "init":
             result = helix_init(args.api_url, args.token, args.out, did=args.did, kid=args.kid, activate=not args.no_activate, env_var=args.env_var)
