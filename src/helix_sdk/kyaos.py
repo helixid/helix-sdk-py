@@ -10,7 +10,8 @@ canonical JSON and hashing (L1-B), EdDSA JWS and the Signer (L1-C), the
 session handshake and the detached response proof (L2-A), the per-request
 holder-of-key proof and the carried chain (C-C), the local verifier (F-2,
 C-C) as ``kyaos.verifier``, the signed needs_authorization challenge and the
-resume retry (L3-E), consent at Helix as ``kyaos.consent`` (L3-H), the Helix agent registry and the
+resume retry (L3-E), consent at Helix as ``kyaos.consent`` (L3-H), a user's upstream account (GitHub) linked through Helix as
+``kyaos.connections``, the Helix agent registry and the
 DID check of a service by its URL as ``kyaos.registry``, and reading a server's ``/.well-known/mcp`` discovery
 document (L1-D), and the signing transport for the official MCP client (``helix_transport``).
 
@@ -75,8 +76,9 @@ from . import verifier
 from .credentials import DELEGATION_LINK_CONTEXT, build_delegation_hop, first_link_input
 from .hand_off import LINK_COPY_REQUEST_TYP, STATUS_ENTRY_REQUEST_TYP, HandOffError, card_depth_limit, hand_off
 from . import consent
+from . import connections
 from . import registry
-from .errors import ConsentFlowError
+from .errors import ConnectionFlowError, ConsentFlowError
 from .request_proof import (
     DELEGATION_CHAIN_META_KEY,
     ProofCall,
@@ -174,6 +176,8 @@ __all__ = [
     "is_needs_authorization", "read_challenge", "retry_with_resume", "with_resume", "NeedsAuthorizationError",
     # consent at Helix: the user's did:key signs the root hop (L3-H)
     "consent", "ConsentFlowError",
+    # connections: a user's upstream account (GitHub) linked through Helix, and its token per call
+    "connections", "ConnectionFlowError",
     # the Helix agent registry, and the DID check of a service by its URL (registry v3)
     "registry",
     # discovery: /.well-known/mcp, client side (L1-D)

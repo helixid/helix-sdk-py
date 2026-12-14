@@ -393,14 +393,46 @@ class ConsentFlowError(HelixError):
     withdrawal. ``reason`` is one of helix_sdk.consent.ConsentReasons,
     ``status`` the HTTP status Helix answered with, when it answered."""
 
-    def __init__(self, reason: str, message: str = "consent flow failed", status: int = 400, helix_code: Optional[str] = None) -> None:
+    def __init__(
+        self, reason: str, message: str = "consent flow failed", status: int = 400, helix_code: Optional[str] = None, fix_url: Optional[str] = None
+    ) -> None:
         details: Dict[str, Any] = {"reason": reason}
         if helix_code is not None:
             details["helixCode"] = helix_code
+        if fix_url is not None:
+            details["fixUrl"] = fix_url
         super().__init__(codes.CONSENT_FLOW_FAILED, message, status, details)
         self.reason = reason
         #: The error code Helix answered with (``CONSENT_GRANT_SCOPE_NOT_ALLOWED``, say), when it answered with one.
         self.helix_code = helix_code
+        #: The console page where the refusal is fixed (``error.fixUrl``), when Helix sent one.
+        self.fix_url = fix_url
+
+
+class ConnectionFlowError(HelixError):
+    """A step of the connections flow (helix_sdk.connections) that did not go through: connect, a status read,
+    a token exchange, a list or a disconnect. ``reason`` is one of helix_sdk.connections.ConnectionReasons,
+    ``http_status`` the HTTP status Helix answered with, when it answered. ``helix_code`` is Helix's own code
+    (``connection_inactive``, ``capability_missing``, ...) and ``fix_url`` the console page with the fix (the
+    agent's Connectors section for a missing scope, say), when Helix sent one."""
+
+    def __init__(
+        self,
+        reason: str,
+        message: str = "connection flow failed",
+        status: int = 400,
+        helix_code: Optional[str] = None,
+        fix_url: Optional[str] = None,
+    ) -> None:
+        details: Dict[str, Any] = {"reason": reason}
+        if helix_code is not None:
+            details["helixCode"] = helix_code
+        if fix_url is not None:
+            details["fixUrl"] = fix_url
+        super().__init__(codes.CONNECTION_FLOW_FAILED, message, status, details)
+        self.reason = reason
+        self.helix_code = helix_code
+        self.fix_url = fix_url
 
 
 class JWTExpiredError(HelixError):
