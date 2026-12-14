@@ -37,6 +37,7 @@ import nacl.exceptions
 import nacl.signing
 
 from ..errors import InvalidJWSError
+from ..document_limits import document_too_large_message, is_document_too_large
 from ..key_validity import KeyValidityReasons, key_validity_problem, proof_time
 from ..keys import _normalize_ed25519_private_key, derive_public_key, multibase_to_public_key_hex
 from .common import base58btc_decode
@@ -296,6 +297,9 @@ class _ParsedJws:
 def _parse_jws(jws: Any) -> _ParsedJws:
     if not isinstance(jws, str):
         raise InvalidJWSError(JwsReasons.MALFORMED, "JWS must be a string")
+    # Bounded before anything is decoded: an oversized JWS is refused for its size alone.
+    if is_document_too_large(jws):
+        raise InvalidJWSError(JwsReasons.MALFORMED, document_too_large_message("the JWS"))
     segments = jws.split(".")
     if len(segments) != 3 or any(len(segment) == 0 for segment in segments):
         raise InvalidJWSError(JwsReasons.MALFORMED, "Compact JWS must be header.payload.signature")

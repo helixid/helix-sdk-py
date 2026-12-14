@@ -23,6 +23,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+from ..document_limits import document_too_large_message, is_document_too_large
 from ..errors import AuditEventInvalidError
 from .digest import utf16_length
 from .types import AUDIT_EVENT_SCHEMA, AUDIT_EVENT_TYPES, AUDIT_EVENT_VERSION, AuditProducerEvent, audit_event_family
@@ -394,7 +395,10 @@ _audit_producer_event_validator = _object(
 
 
 def validate_audit_event(value: Any) -> Tuple[bool, Any]:
-    """``(True, event)`` for a producer event, else ``(False, issues)``."""
+    """``(True, event)`` for a producer event, else ``(False, issues)``. An event over the document size limit is
+    refused for its size alone, before the schema runs."""
+    if is_document_too_large(value):
+        return False, [{"path": "", "message": document_too_large_message("the event")}]
     issues: Issues = []
     _audit_producer_event_validator(value, "", issues)
     if not issues:

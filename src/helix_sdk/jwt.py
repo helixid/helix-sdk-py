@@ -19,6 +19,7 @@ from typing import Any, Dict, Tuple
 
 from . import keys
 from .errors import InvalidJWTError, JWTExpiredError
+from .document_limits import document_too_large_message, is_document_too_large
 
 _JWT_HEADER = {"alg": "EdDSA", "typ": "JWT", "crv": "Ed25519"}
 
@@ -43,6 +44,11 @@ def _parse_json_part(part: str, label: str) -> Any:
 
 
 def _split_token(token: str) -> Tuple[str, str, str]:
+    if not isinstance(token, str):
+        raise InvalidJWTError("JWT must be a string")
+    # Bounded before anything is decoded: an oversized token is refused for its size alone.
+    if is_document_too_large(token):
+        raise InvalidJWTError(document_too_large_message("the JWT"))
     parts = token.split(".")
     if len(parts) != 3 or any(len(p) == 0 for p in parts):
         raise InvalidJWTError("JWT must contain header, payload, and signature")

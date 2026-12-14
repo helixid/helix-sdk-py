@@ -41,6 +41,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from . import codes
 from .errors import HelixError
+from .document_limits import document_too_large_message, is_document_too_large
 
 KYA_OS_CARD_SERVICE_TYPE = "KyaOsEntityCard"
 KYA_OS_CARD_SERVICE_ID = "#kya-os-card"
@@ -270,7 +271,10 @@ def _level2_capability_ok(capability: Any) -> bool:
 
 
 def validate_entity_card(value: Any) -> List[str]:
-    """The issues ``value`` has against the strict card schema (empty: it is a card)."""
+    """The issues ``value`` has against the strict card schema (empty: it is a card). A card larger than the size
+    limit (helix_sdk.document_limits) is refused for its size alone, before any member is read."""
+    if is_document_too_large(value):
+        return [f": {document_too_large_message('the card')}"]
     issues: List[str] = []
     card = _strict_object(value, "", _CARD_MEMBERS, issues)
     if card is None:
