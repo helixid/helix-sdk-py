@@ -17,6 +17,7 @@ from helix_sdk import kyaos
 from helix_sdk.credentials import build_delegation_hop, evaluate_delegation_chain, verify_data_integrity
 from helix_sdk.crypto.jws import EnvSigner, read_jws_header, verify_jws_by_kid
 from helix_sdk.custody import HelixCustodialSigner
+from helix_sdk.document_limits import DEFAULT_MAX_DOCUMENT_BYTES
 from helix_sdk.hand_off import LINK_COPY_REQUEST_TYP, STATUS_ENTRY_REQUEST_TYP, HandOffError, card_depth_limit, hand_off
 from helix_sdk.keys import generate_key_pair, public_key_to_multibase
 from helix_sdk.verifier.resolve import did_key_document
@@ -312,6 +313,28 @@ def test_reads_the_card_the_agents_did_document_points_to_by_default() -> None:
     card_gone = WithDocuments({did_json: Response(200, document), card_json: Response(404, {})})
     with pytest.raises(HandOffError) as error:
         hand_off(HELIX, signer, RECEIVER, ["orders:read"], service_did=SERVICE, http=card_gone)
+    assert error.value.step == "depth"
+    gone = str(error.value)
+
+    # A card whose raw body is over the document size limit reads as not served, and is never parsed.
+    class Raw(Response):
+        def __init__(self, content: bytes) -> None:
+            super().__init__(200, None)
+            self.content = content
+            self.headers = {"content-type": "application/json"}
+
+        def json(self) -> Any:
+            raise AssertionError("a body over the limit is never parsed")
+
+    huge = json.dumps(card_of(did_web, 0)).encode() + b" " * DEFAULT_MAX_DOCUMENT_BYTES
+    with pytest.raises(HandOffError) as error:
+        hand_off(HELIX, signer, RECEIVER, ["orders:read"], service_did=SERVICE, http=WithDocuments({did_json: Response(200, document), card_json: Raw(huge)}))
+    assert (error.value.step, str(error.value)) == ("depth", gone)
+    # Under the limit, the raw body is parsed and read as before.
+    with pytest.raises(HandOffError, match="allows 0 link"):
+        hand_off(HELIX, signer, RECEIVER, ["orders:read"], service_did=SERVICE, http=WithDocuments({did_json: Response(200, document), card_json: Raw(json.dumps(card_of(did_web, 0)).encode())}))
+    with pytest.raises(HandOffError) as error:
+        hand_off(HELIX, signer, RECEIVER, ["orders:read"], service_did=SERVICE, http=WithDocuments({did_json: Response(200, document), card_json: Raw(b"<html>")}))
     assert error.value.step == "depth"
 
 

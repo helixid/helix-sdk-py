@@ -30,9 +30,10 @@ user), ``link_reused`` (the same request is still waiting: the same link
 again) or ``already_connected`` (an active connection already covers
 everything asked: no link, nothing for the user to do).
 
-:func:`tools` gives ``list_connections`` and ``disconnect_connection`` as chat
-tools for the agent's model, so a user can say "disconnect my GitHub" without
-the developer writing that path. Nothing here is connector-specific: every
+:func:`tools` gives ``list_connections``, ``disconnect_connection`` and
+``request_connection`` as chat tools for the agent's model, so a user can say
+"connect my GitHub" or "disconnect my GitHub" without the developer writing
+that path. Nothing here is connector-specific: every
 connector Helix runs works the same way. GitHub is the ``github-app``
 connector (Helix's GitHub App): per-repository scopes from
 :func:`repo_scope`, and every token GitHub narrows to the asked repositories
@@ -101,6 +102,8 @@ class ConnectionReasons:
     UNREACHABLE = "connection_unreachable"
     #: A ``connector`` + ``app_user_id`` token target names a connector with no known resource and none was given.
     RESOURCE_REQUIRED = "connection_resource_required"
+    #: A token request named no scope: every token names its scope. Nothing was sent.
+    SCOPE_REQUIRED = "scope_required"
 
 
 _REPOSITORY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$")
@@ -146,7 +149,10 @@ def git_env(token: Union[UpstreamToken, str]) -> Dict[str, str]:
 
         subprocess.run(["git", "clone", url], env={**os.environ, **git_env(token)}, check=True)
 
-    One ``get_token`` per action: the token is short-lived, so don't keep it."""
+    One ``get_token`` per action: the token is short-lived, so don't keep it.
+
+    It sets ``GIT_CONFIG_COUNT``, ``GIT_CONFIG_KEY_0`` and ``GIT_CONFIG_VALUE_0``, so merged over an environment that
+    already passes git config through those variables, it replaces them."""
     value = token.access_token if isinstance(token, UpstreamToken) else token
     if not isinstance(value, str) or value == "" or re.search(r"\s", value):
         raise ValueError("git_env needs the access token from get_token: a non-empty string with no spaces or line breaks")
@@ -175,6 +181,12 @@ def app_user_of(app_user_id: Optional[str] = None, user_ref: Optional[str] = Non
     if not isinstance(value, str) or value == "":
         raise ConnectionFlowError(ConnectionReasons.REFUSED, "Name the user with app_user_id: your app's own id for the person", 400, "invalid_request")
     return value
+
+
+def _person_claims(app_user_id: str) -> Dict[str, str]:
+    """The signed claims naming the person: ``appUserId``, and ``userRef`` with the same value, its earlier name, so a
+    Helix from before ``appUserId`` reads it too."""
+    return {"appUserId": app_user_id, "userRef": app_user_id}
 
 
 def _refusal(status: int, body: Any) -> ConnectionFlowError:
@@ -282,7 +294,7 @@ class ConnectionsClient:
         it must be one of the agent's allowed return URLs (the agent's page in the console). Confirm with
         :meth:`status`, never trust the query string."""
         person = app_user_of(app_user_id, user_ref)
-        claims: Dict[str, Any] = {"connector": connector, "scopes": list(scopes), "appUserId": person}
+        claims: Dict[str, Any] = {"connector": connector, "scopes": list(scopes), **_person_claims(person)}
         if label is not None:
             claims["label"] = label
         if return_url is not None:
@@ -290,7 +302,9 @@ class ConnectionsClient:
         request = self._sign(claims, CONNECTION_REQUEST_TYP, self._collection_url)
         answer = self._call("POST", self._collection_url, {"content-type": "application/json"}, json.dumps({"request": request}))
         result = dict(answer) if isinstance(answer, Mapping) else {}
-        result.setdefault("outcome", "link_created" if "authorizationUrl" in result else "already_connected")
+        # A Helix from before connect outcomes answers a new link with no outcome.
+        if result.get("outcome") is None:
+            result["outcome"] = ConnectOutcomes.LINK_CREATED
         return result
 
     def status(self, connection_id: str) -> Dict[str, Any]:
@@ -301,7 +315,7 @@ class ConnectionsClient:
     def list(self, app_user_id: Optional[str] = None, *, connector: Optional[str] = None, user_ref: Optional[str] = None) -> List[Dict[str, Any]]:
         """``GET /v1/connections``: the user's live connections held by this agent (active, or still being linked),
         newest first; with ``connector``, only that connector's."""
-        claims: Dict[str, Any] = {"appUserId": app_user_of(app_user_id, user_ref)}
+        claims: Dict[str, Any] = _person_claims(app_user_of(app_user_id, user_ref))
         if connector is not None:
             claims["connector"] = connector
         body = self._call("GET", self._collection_url, self._signed_header(claims, CONNECTION_READ_TYP, self._collection_url))
@@ -345,8 +359,8 @@ class ConnectionsClient:
         grant: Optional[str] = None,
         user_ref: Optional[str] = None,
     ) -> UpstreamToken:
-        """``POST /v1/token``: the user's upstream token for one call, by ``connection`` id, or by ``connector``
-        and ``app_user_id`` (+ ``label``). By connector, Helix uses the newest of the user's connections whose
+        """``POST /v1/token``: the user's upstream token for one call, for ``scope`` (required), by ``connection``
+        id, or by ``connector`` and ``app_user_id`` (+ ``label``). By connector, Helix uses the newest of the user's connections whose
         grant covers ``scope`` (a read grant and a later write grant can both be live; a write grant also
         serves a read, with a read-only token).
 
@@ -355,15 +369,20 @@ class ConnectionsClient:
         :data:`CONNECTOR_RESOURCES` is used (a connector not listed raises ``connection_resource_required``). Left
         out by ``connection``, none is sent and Helix uses the connection's connector's own.
 
-        ``scope`` narrows the token to some of the connection's scopes. ``grant`` is the grant VC id the agent acts
+        ``scope`` is the scopes the token is for, some or all of the connection's, e.g.
+        ``[repo_scope("read", "acme/api")]``. Required: a token always names its scope, and Helix refuses a request
+        without one. Left out or empty, ConnectionFlowError ``scope_required`` is raised and nothing is sent. ``grant`` is the grant VC id the agent acts
         under (``connection["grant"]["id"]``); Helix refuses the exchange if it is not the connection's."""
         if (connection is None) == (connector is None):
             raise ValueError("get_token: name the connection, or the connector and app_user_id")
+        # A token always names its scope; Helix refuses a request without one, so none is sent.
+        if not isinstance(scope, (list, tuple)) or not scope or not all(isinstance(entry, str) and entry.strip() for entry in scope):
+            raise ConnectionFlowError(ConnectionReasons.SCOPE_REQUIRED, "Name the scope, e.g. repo:read:owner/repo", 400)
         claims: Dict[str, Any]
         if connection is not None:
             claims = {"connection": connection}
         else:
-            claims = {"connector": connector, "appUserId": app_user_of(app_user_id, user_ref)}
+            claims = {"connector": connector, **_person_claims(app_user_of(app_user_id, user_ref))}
             if label is not None:
                 claims["label"] = label
             resource = resource if resource is not None else CONNECTOR_RESOURCES.get(connector)  # type: ignore[arg-type]
@@ -383,14 +402,16 @@ class ConnectionsClient:
         }
         if resource:
             form["resource"] = resource
-        if scope:
-            form["scope"] = " ".join(scope)
+        form["scope"] = " ".join(scope)
         body = self._call("POST", audience, {"content-type": "application/x-www-form-urlencoded", "accept": "application/json"}, urlencode(form))
         body = body if isinstance(body, Mapping) else {}
+        access_token = body.get("access_token")
+        if not isinstance(access_token, str) or access_token == "":
+            raise ConnectionFlowError(ConnectionReasons.REFUSED, "Helix answered the token request without an access token", 502)
         expires_in = body.get("expires_in")
         granted = body.get("scope")
         return UpstreamToken(
-            access_token=str(body.get("access_token", "")),
+            access_token=access_token,
             token_type="Bearer",
             expires_in=expires_in if isinstance(expires_in, int) and not isinstance(expires_in, bool) else None,
             scopes=[part for part in granted.split(" ") if part] if isinstance(granted, str) else [],
@@ -419,7 +440,7 @@ class ConnectionsClient:
             raise ValueError("disconnect: name the connection, or the connector and app_user_id")
         if connection is not None:
             return self.revoke(connection)
-        claims: Dict[str, Any] = {"connector": connector, "appUserId": app_user_of(app_user_id, user_ref)}
+        claims: Dict[str, Any] = {"connector": connector, **_person_claims(app_user_of(app_user_id, user_ref))}
         if label is not None:
             claims["label"] = label
         url = self._collection_url
@@ -505,10 +526,36 @@ def disconnect_only_connection(
     return {"ok": True, "disconnected": [_tool_connection(connection) for connection in revoked if isinstance(connection, Mapping)], "upstreamRevoked": result.get("upstreamRevoked")}
 
 
+def _request_connection(client: ConnectionsClient, app_user_id: str, *, repository: Any = None, access: Any = None) -> Dict[str, Any]:
+    """Connects the user's GitHub (``github-app``) for one ``repository`` (``owner/repo``), ``access`` ``read`` or
+    ``write``, and says what the user has to do. Returns ``{ok: True, status: "link", authorizationUrl, expiresAt,
+    connectionId}`` (a new link, or the one still waiting for the same request), or ``{ok: True, status:
+    "already_connected", connectionId}``. Never a token. Refused before anything is sent: ``{ok: False, error:
+    "invalid_request"}`` for another access, ``invalid_scope`` for a repository that is not ``owner/repo``."""
+    if access not in ("read", "write"):
+        return {"ok": False, "error": "invalid_request", "message": 'access is "read" or "write"'}
+    scope = repo_scope(access, repository if isinstance(repository, str) else "")
+    started = client.connect("github-app", [scope], app_user_id=app_user_id)
+    found = started.get("connection")
+    connection: Mapping[str, Any] = found if isinstance(found, Mapping) else {}
+    if started.get("outcome") == ConnectOutcomes.ALREADY_CONNECTED:
+        return {"ok": True, "status": "already_connected", "connectionId": connection.get("id")}
+    return {
+        "ok": True,
+        "status": "link",
+        "authorizationUrl": started.get("authorizationUrl"),
+        "expiresAt": started.get("expiresAt"),
+        "connectionId": connection.get("id"),
+    }
+
+
 def tools(client: ConnectionsClient, app_user_id: Optional[str] = None, *, user_ref: Optional[str] = None) -> List[ConnectionTool]:
-    """Two chat tools over ``client`` for one user (``app_user_id``, the same id the agent connected them under):
-    ``list_connections`` (what the user has linked through this agent) and ``disconnect_connection`` (unlink one;
-    Helix revokes the grant and the upstream token). Pass them to the agent's model."""
+    """Three chat tools over ``client`` for one user (``app_user_id``, the same id the agent connected them under), in
+    this order: ``list_connections`` (what the user has linked through this agent), ``disconnect_connection`` (unlink
+    one; Helix revokes the grant and the upstream token) and ``request_connection`` (connect the user's GitHub for one
+    repository: a link to show them, or already connected). Pass them to the agent's model. No tool ever returns a
+    token: when the agent acts, it gets one with :meth:`ConnectionsClient.get_token`, naming the scope
+    (``repo_scope(access, repository)``, the same the tool asked for)."""
     person = app_user_of(app_user_id, user_ref)
 
     def list_connections(arguments: Mapping[str, Any]) -> Dict[str, Any]:
@@ -521,6 +568,12 @@ def tools(client: ConnectionsClient, app_user_id: Optional[str] = None, *, user_
     def disconnect_connection(arguments: Mapping[str, Any]) -> Dict[str, Any]:
         try:
             return disconnect_only_connection(client, person, connector=_optional_text(arguments, "connector"), label=_optional_text(arguments, "label"))
+        except ConnectionFlowError as error:
+            return _refused(error)
+
+    def request_connection_tool(arguments: Mapping[str, Any]) -> Dict[str, Any]:
+        try:
+            return _request_connection(client, person, repository=_optional_text(arguments, "repository"), access=_optional_text(arguments, "access"))
         except ConnectionFlowError as error:
             return _refused(error)
 
@@ -558,6 +611,28 @@ def tools(client: ConnectionsClient, app_user_id: Optional[str] = None, *, user_
                 "additionalProperties": False,
             },
             execute=disconnect_connection,
+        ),
+        ConnectionTool(
+            name="request_connection",
+            description=(
+                "Connect the user's GitHub to this agent through Helix for one repository: read (clone, fetch) or write "
+                "(also push). Ask for write only when you need to push. "
+                'When the answer has status "link", show authorizationUrl to the user, ask them to open it, approve on '
+                "Helix and sign in at GitHub, and wait for them to say they are done before you use the repository; "
+                "the link stops working at expiresAt. "
+                'When the answer has status "already_connected", the user already connected it: carry on, there is '
+                "nothing for them to do."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "repository": {"type": "string", "description": 'The GitHub repository, as owner/repo (e.g. "acme/api").'},
+                    "access": {"type": "string", "enum": ["read", "write"], "description": '"read" to clone and fetch, "write" to also push.'},
+                },
+                "required": ["repository", "access"],
+                "additionalProperties": False,
+            },
+            execute=request_connection_tool,
         ),
     ]
 

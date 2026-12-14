@@ -19,7 +19,7 @@ from calendar import monthrange
 from typing import Any, Callable, Mapping, Optional
 
 from ..credentials import DidResolver, issuer_of, verify_data_integrity
-from ..document_limits import document_too_large_message, is_document_too_large
+from ..document_limits import DocumentTooLargeError, document_too_large_message, is_document_too_large, parse_json_document
 from .codes import ReasonCodes
 from .status import FetchStatusList, StatusListRead, decode_status_list_bits, parse_status_bound
 
@@ -178,19 +178,25 @@ def read_status_list_credential(document: Any, resolve_did: DidResolver, fresh: 
     return _read_list(document, kind, resolve_did, fresh, max_document_bytes)
 
 
-#: ``fetch(url)`` returning ``(status, body)``: the host's SafeFetch (https only, public unicast, bounds).
+#: ``fetch(url)`` returning ``(status, body)``: the host's SafeFetch (https only, public unicast, bounds). A raw body
+#: (``bytes``) is measured against the size limit before it is parsed; a parsed one, once parsed.
 StatusListHttpFetch = Callable[[str], "tuple[int, Any]"]
 
 
 def create_status_list_fetcher(fetch: StatusListHttpFetch, resolve_did: DidResolver, max_document_bytes: Optional[int] = None) -> FetchStatusList:
-    """A ``fetch_status_list`` seam over ``fetch``: unreachable or non-2xx is ``status_unavailable``; the rest keeps the reader's code.
-    ``max_document_bytes``: the most bytes a list may take as JSON; default the process-wide document size limit."""
+    """A ``fetch_status_list`` seam over ``fetch``: unreachable, non-2xx or a body that is not JSON is
+    ``status_unavailable``; the rest keeps the reader's code. ``max_document_bytes``: the most bytes a list may take,
+    raw and as JSON; default the process-wide document size limit. A raw body over it is malformed, as a parsed one
+    over it is, and is never parsed."""
 
     def fetch_status_list(url: str) -> StatusListRead:
         try:
             status, body = fetch(url)
             if not 200 <= status < 300:
                 raise ValueError(f"answered {status}")
+            body = parse_json_document(body, max_document_bytes)
+        except DocumentTooLargeError:
+            raise _malformed(document_too_large_message("the status list", max_document_bytes)) from None
         except Exception as exc:  # noqa: BLE001 - whatever stopped the read fails closed
             raise StatusListError(ReasonCodes.STATUS_UNAVAILABLE, f"status list {url} could not be read: {exc}") from exc
         return read_status_list_credential(body, resolve_did, fresh=True, max_document_bytes=max_document_bytes)

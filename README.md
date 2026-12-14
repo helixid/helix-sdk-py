@@ -226,7 +226,9 @@ agent's key), both from the console.
 **Who the user is.** `app_user_id` is your app's own id for the person. Helix doesn't create an account for them, it only remembers which GitHub account they linked.
 A connection is that link: one person, through your agent, to one GitHub
 account, with the access they approved. (`user_ref`, its earlier name, still
-works; given together, they must be the same.)
+works; given together, they must be the same. The SDK signs `userRef` with the
+same value next to `appUserId`, so a Helix server from before `appUserId`
+reads the user too.)
 
 ```python
 from helix_sdk import HelixCustodialSigner, kyaos
@@ -248,7 +250,7 @@ else:
 #    Already connected, it returns at once.
 connection = connections.wait_until_active(started)
 
-# 3. Get a token each time you need one. Don't store it.
+# 3. Get a token each time you need one, naming its scope. Don't store it.
 token = connections.get_token(connection=connection["id"], scope=[scope])
 
 # 4. Use it. GitHub refuses anything outside octo-org/website, read only.
@@ -264,6 +266,12 @@ readme = requests.get(
 `connection=`: Helix then uses the newest of the user's connections that
 covers `scope`.
 
+**A token names its scope.** `get_token` needs `scope` (for example
+`[repo_scope("read", "acme/api")]`). Without one it raises
+`ConnectionFlowError` with reason `scope_required` ("Name the scope, e.g.
+repo:read:owner/repo") and sends nothing; Helix refuses a token request
+without a scope too.
+
 **What `connect` answers.** `outcome` is one of:
 
 - `link_created`: a new link. Show `authorizationUrl` to the user.
@@ -272,6 +280,9 @@ covers `scope`.
   so asking twice never sends the user two links.
 - `already_connected`: an active connection already covers everything you
   asked. There is no link and nothing for the user to do.
+
+An answer with no `outcome` (a Helix server from before outcomes) reads as
+`link_created`.
 
 A link nobody finishes expires after 10 minutes. Any GitHub token it picked
 up on the way is revoked at GitHub and deleted.
@@ -315,7 +326,10 @@ Get one token per action, and never reuse it.
 `kyaos.connections.git_env(token)` returns the environment for both: a
 per-command `http.https://github.com/.extraheader` through
 `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0`, and
-`GH_TOKEN`. Merge it over your own environment for one command:
+`GH_TOKEN`. Merge it over your own environment for one command. It sets
+`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`, so if your
+environment already passes git config through those variables, the merge
+replaces them.
 
 ```python
 import os, subprocess
@@ -327,18 +341,32 @@ subprocess.run(["gh", "pr", "list", "--repo", "octo-org/website"], env=env, chec
 ```
 
 **Chat agents.** `kyaos.connections.tools(connections, app_user_id)` gives
-two ready-made tools for the agent's model: `list_connections` and
-`disconnect_connection`. Each has `name`, `description`, `input_schema`
-(JSON Schema; `to_dict()` is an Anthropic tool definition) and
-`execute(arguments)`. With them, a user can say "disconnect my GitHub": when
-the user names no service and has exactly one connected account, that one is
-disconnected; with several, the tool lists them so the model can ask which. A
-refusal comes back to the model with its `fixUrl`.
+three ready-made tools for the agent's model, in this order:
+`list_connections`, `disconnect_connection` and `request_connection`. Each has
+`name`, `description`, `input_schema` (JSON Schema; `to_dict()` is an
+Anthropic tool definition) and `execute(arguments)`. With them, a user can say
+"connect my GitHub for acme/api" or "disconnect my GitHub": when the user
+names no service to disconnect and has exactly one connected account, that
+one is disconnected; with several, the tool lists them so the model can ask
+which. A refusal comes back to the model as
+`{"ok": False, "error", "message", "fixUrl"?}`.
+
+`request_connection` takes `{"repository": "owner/repo", "access": "read" | "write"}`
+and calls `connect` for the `github-app` connector. It answers with the link
+for the user, or with "already connected". It never returns a token:
+
+```python
+{"ok": True, "status": "link", "authorizationUrl": ..., "expiresAt": ..., "connectionId": ...}  # link_created or link_reused
+{"ok": True, "status": "already_connected", "connectionId": ...}
+```
+
+Its description tells the model to show the link to the user and wait for
+them, and that `already_connected` means carry on.
 
 **From the command line.** `helix connect github --repo acme/api --access read --app-user-id u_42`
 checks a connection end to end with no code. It prints the link or "already
-connected", waits for the user, makes one harmless GitHub call with a token,
-and prints success or Helix's refusal with its fix link. It never prints the
+connected", waits for the user, makes one harmless GitHub call with a
+read-only token (also for `--access write`), and prints success or Helix's refusal with its fix link. It never prints the
 token. `helix connections list` and `helix connections disconnect` do the
 rest:
 
@@ -351,6 +379,8 @@ helix connections disconnect --app-user-id u_42 --connector github   # or --conn
 They run as the agent (`HELIX_AGENT_DID` with `HELIX_API_KEY`, or with
 `HELIX_SIGNING_KEY` for an agent that holds its own key), against
 `--api-url`, else `HELIX_API_URL`, else `https://api.helixid.dev`.
+`helix connect --timeout <seconds>` takes a whole number of seconds above 0
+(default 600); anything else is refused.
 
 More in [Connections](https://docs.helixid.dev/concepts/connections).
 
@@ -363,6 +393,13 @@ status list about 1 KB. Change it for the process with
 `helix_sdk.document_limits.set_max_document_bytes(n)` (`None` restores the
 default); `helix_sdk.verifier.create_status_list_fetcher`, the status list
 readers and `validate_json_schema` also take `max_document_bytes`.
+
+When the SDK fetches a document itself (the status list fetcher, Entity Cards
+and DID documents), it measures the raw body before parsing it: a declared
+`content-length` over the limit is refused before the body is read, and a
+body is read only up to the limit where the SDK reads it itself. A fetch
+function you pass in that returns the raw body as `bytes` is measured the
+same way; one that returns parsed JSON is measured once parsed.
 
 ## Cross-language parity
 

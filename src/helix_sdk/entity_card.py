@@ -41,7 +41,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from . import codes
 from .errors import HelixError
-from .document_limits import document_too_large_message, is_document_too_large
+from .document_limits import DocumentTooLargeError, document_too_large_message, is_document_too_large, parse_json_document
 
 KYA_OS_CARD_SERVICE_TYPE = "KyaOsEntityCard"
 KYA_OS_CARD_SERVICE_ID = "#kya-os-card"
@@ -682,10 +682,11 @@ def default_outbound_fetch() -> Callable[..., SafeFetchResponse]:
 
 
 def _fetch_json_through_safe_fetch(url: str) -> Any:
+    """The raw body at ``url`` (bytes), parsed by :func:`_read_json` once it is measured."""
     response = default_outbound_fetch()(url)
     if not response.ok:
         raise EntityCardError("unavailable", f"{url} answered HTTP {response.status}")
-    return response.json()
+    return response.body
 
 
 # ── Resolution ───────────────────────────────────────────────────────────────
@@ -700,7 +701,11 @@ class ResolvedEntityCard:
 
 def _read_json(url: str, fetch_json: Optional[FetchJson], what: str) -> Any:
     try:
-        return (fetch_json or _fetch_json_through_safe_fetch)(url)
+        # The raw body is measured before it is parsed: a document over the size limit is never parsed. A
+        # ``fetch_json`` that answers parsed JSON is measured once parsed.
+        return parse_json_document((fetch_json or _fetch_json_through_safe_fetch)(url))
+    except DocumentTooLargeError as err:
+        raise EntityCardError(f"{what}_unavailable", f"{what} at {url}: {document_too_large_message('the ' + what.replace('_', ' '))}") from err
     except EntityCardError as err:
         if err.reason == "unavailable":
             raise EntityCardError(f"{what}_unavailable", f"{what} at {url} could not be read: {err}") from err

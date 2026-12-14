@@ -17,8 +17,8 @@ you hold). Helix is ``--api-url``, else ``HELIX_API_URL``, else
 ``https://api.helixid.dev``.
 
 ``connect`` prints the consent link (or "already connected"), waits for the
-user, gets a token and makes one read-only GitHub call with it (the
-repository's metadata), then prints success, or the exact refusal with its fix
+user, gets a read-only token (also for ``--access write``) and makes one
+GitHub call with it (the repository's metadata), then prints success, or the exact refusal with its fix
 link. The token is used once and never printed.
 """
 
@@ -80,6 +80,15 @@ def _github_get(url: str, headers: Mapping[str, str]) -> Tuple[int, Any]:
     return response.status_code, body
 
 
+def parse_timeout_seconds(value: str) -> int:
+    """``--timeout``: a whole number of seconds above 0; anything else (``abc``, ``-5``, ``1.5``) is refused."""
+    text = value.strip() if isinstance(value, str) else ""
+    seconds = int(text) if text.isascii() and text.isdigit() else 0
+    if seconds < 1 or seconds > 9_007_199_254_740_991:
+        raise argparse.ArgumentTypeError(f'--timeout is a whole number of seconds above 0, not "{value}"')
+    return seconds
+
+
 def describe_refusal(error: BaseException) -> str:
     """A refusal as the user reads it: Helix's message and code, and the console page that fixes it."""
     if isinstance(error, ConnectionFlowError):
@@ -106,7 +115,7 @@ def add_connection_commands(sub: Any) -> None:
     connect = sub.add_parser(
         "connect",
         help='check a GitHub connection end to end: print the consent link (or "already connected"), wait for the user, '
-        "then make one read-only GitHub call with a token (never printed)",
+        "then make one GitHub call with a read-only token (never printed)",
     )
     connect.add_argument("connector", help="github (Helix's GitHub App)")
     connect.add_argument("--repo", required=True, metavar="OWNER/REPO", help="the repository to ask for")
@@ -115,7 +124,7 @@ def add_connection_commands(sub: Any) -> None:
     connect.add_argument("--label", help="which of the person's GitHub accounts, when they link several")
     connect.add_argument("--return-url", help="where Helix sends the person afterwards: one of the agent's allowed return URLs")
     connect.add_argument("--api-url", default=api_url, help="Helix API base URL")
-    connect.add_argument("--timeout", type=int, default=600, help="how long to wait for the person, in seconds (default 600)")
+    connect.add_argument("--timeout", type=parse_timeout_seconds, default=600, help="how long to wait for the person, in whole seconds (default 600)")
 
     connections = sub.add_parser("connections", help="a person's connections held by this agent")
     connections_sub = connections.add_subparsers(dest="connections_command", required=True)
@@ -133,8 +142,8 @@ def add_connection_commands(sub: Any) -> None:
 
 def run_connect(args: argparse.Namespace, client: ConnectionsClient, github_get: GitHubGet, log: Callable[[str], None]) -> Dict[str, Any]:
     """``helix connect github --repo acme/api --access read --app-user-id u_42``: asks Helix for the connection,
-    prints the consent link (or "already connected"), waits for the user, gets a token and makes one read-only
-    GitHub call with it (the repository's metadata). Prints success; raises with the exact refusal. Never prints the
+    prints the consent link (or "already connected"), waits for the user, gets a read-only token (also for
+    ``--access write``) and makes one GitHub call with it (the repository's metadata). Prints success; raises with the exact refusal. Never prints the
     token. Returns ``{outcome, connection, github: {status, repository}}``."""
     connector = connector_id(args.connector)
     if connector != "github-app":
@@ -142,6 +151,11 @@ def run_connect(args: argparse.Namespace, client: ConnectionsClient, github_get:
     if args.access not in ("read", "write"):
         raise ValueError(f'--access is read or write, not "{args.access}"')
     scope = repo_scope(args.access, args.repo)
+    # The check is one GET: a read-only token is enough, whatever access the connection has.
+    read_scope = repo_scope("read", args.repo)
+    timeout = args.timeout
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
+        raise ValueError(f'--timeout is a whole number of seconds above 0, not "{timeout}"')
     what = f"read and write {args.repo}" if args.access == "write" else f"read {args.repo}"
 
     started = client.connect(connector, [scope], app_user_id=args.app_user_id, label=args.label, return_url=args.return_url)
@@ -152,13 +166,13 @@ def run_connect(args: argparse.Namespace, client: ConnectionsClient, github_get:
         log(f"{lead} to let this agent {what} (it expires at {started.get('expiresAt')}):")
         log(f"  {started.get('authorizationUrl')}")
         log("Waiting for the user to approve on Helix and sign in at GitHub...")
-    connection = client.wait_until_active(started, timeout_seconds=args.timeout)
+    connection = client.wait_until_active(started, timeout_seconds=timeout)
     account = _account(connection, "the GitHub account")
     if started["outcome"] != ConnectOutcomes.ALREADY_CONNECTED:
         log(f"Connected: {account}.")
 
-    # One token for one call, never printed or kept.
-    token = client.get_token(connection=str(connection["id"]), scope=[scope])
+    # One read-only token for one GET, never printed or kept.
+    token = client.get_token(connection=str(connection["id"]), scope=[read_scope])
     status, body = github_get(
         f"https://api.github.com/repos/{args.repo}",
         {
@@ -172,7 +186,7 @@ def run_connect(args: argparse.Namespace, client: ConnectionsClient, github_get:
         message = body.get("message") if isinstance(body, Mapping) and isinstance(body.get("message"), str) else None
         raise RuntimeError(f"GitHub refused the token for {args.repo}: HTTP {status}{f' {message}' if message else ''}")
     name = body["full_name"] if isinstance(body, Mapping) and isinstance(body.get("full_name"), str) else args.repo
-    log(f"✓ The connection works: GitHub answered for {name} with a token Helix minted for {account} ({scope}).")
+    log(f"✓ The connection works: GitHub answered for {name} with a read-only token Helix minted for {account} ({read_scope}).")
     return {"outcome": started["outcome"], "connection": connection, "github": {"status": status, "repository": name}}
 
 

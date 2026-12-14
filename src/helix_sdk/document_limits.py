@@ -18,7 +18,8 @@ validator also take a per-call ``max_document_bytes``.
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Set
+import json
+from typing import Any, Callable, List, Optional, Set
 
 #: The default limit: 1 MiB.
 DEFAULT_MAX_DOCUMENT_BYTES = 1024 * 1024
@@ -101,7 +102,57 @@ def document_too_large_message(what: str, override: Optional[int] = None) -> str
     return f"{what} is larger than {document_limit(override)} bytes, the most read"
 
 
+class DocumentTooLargeError(ValueError):
+    """Raised by :func:`parse_json_document` and :func:`read_document_bytes` for a body over the limit; each caller
+    turns it into its own refusal."""
+
+    def __init__(self, message: str = "the document is larger than the size limit") -> None:
+        super().__init__(message)
+
+
+def read_document_bytes(read: Callable[[int], bytes], override: Optional[int] = None, declared_length: Optional[str] = None) -> bytes:
+    """The raw body, read with ``read(n)`` (a file-like ``read``) only up to just past the limit (the call's own, else
+    the process-wide one): a declared ``content-length`` over the limit is refused before anything is read. Raises
+    :class:`DocumentTooLargeError` for a body over the limit."""
+    limit = document_limit(override)
+    if declared_length is not None and declared_length.strip().isdigit() and int(declared_length) > limit:
+        raise DocumentTooLargeError()
+    body = read(limit + 1)
+    if len(body) > limit:
+        raise DocumentTooLargeError()
+    return body
+
+
+def parse_json_document(body: Any, override: Optional[int] = None) -> Any:
+    """A fetched JSON document: a raw body (``bytes``) is measured against the limit (the call's own, else the
+    process-wide one) before it is parsed; any other value is JSON already parsed (a ``str`` is a JSON string) and is
+    measured as JSON. Raises :class:`DocumentTooLargeError` for one over the limit, and what ``json.loads`` raises
+    for a raw body that is not JSON."""
+    if isinstance(body, (bytes, bytearray)):
+        if document_bytes(body) > document_limit(override):
+            raise DocumentTooLargeError()
+        return json.loads(body)
+    if is_document_too_large(body, override):
+        raise DocumentTooLargeError()
+    return body
+
+
+def response_json_document(response: Any, override: Optional[int] = None) -> Any:
+    """A JSON document from a ``requests``-shaped response, its raw body measured against the limit before it is
+    parsed: a declared ``content-length`` over the limit is refused, then ``content`` (bytes) is measured and parsed.
+    A response with only ``json()`` is measured once parsed. Raises as :func:`parse_json_document` does."""
+    limit = document_limit(override)
+    headers = getattr(response, "headers", None)
+    declared = headers.get("content-length") if headers is not None and callable(getattr(headers, "get", None)) else None
+    if isinstance(declared, str) and declared.strip().isdigit() and int(declared) > limit:
+        raise DocumentTooLargeError()
+    content = getattr(response, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        return parse_json_document(content, override)
+    return parse_json_document(response.json(), override)
+
+
 __all__ = [
-    "DEFAULT_MAX_DOCUMENT_BYTES", "document_bytes", "document_limit", "document_too_large_message", "get_max_document_bytes",
-    "is_document_too_large", "set_max_document_bytes",
+    "DEFAULT_MAX_DOCUMENT_BYTES", "DocumentTooLargeError", "document_bytes", "document_limit", "document_too_large_message",
+    "get_max_document_bytes", "is_document_too_large", "parse_json_document", "read_document_bytes", "response_json_document", "set_max_document_bytes",
 ]

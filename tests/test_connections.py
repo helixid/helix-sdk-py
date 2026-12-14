@@ -26,6 +26,7 @@ from helix_sdk.connections import (
     TOKEN_EXCHANGE_GRANT_TYPE,
     TOKEN_EXCHANGE_TYP,
     ConnectOutcomes,
+    ConnectionReasons,
     ConnectionsClient,
     UpstreamToken,
     app_user_of,
@@ -145,7 +146,8 @@ def test_connect_signs_a_connection_request_and_returns_the_link_with_its_outcom
         "returnUrl": "https://app.example/back",
     }
     assert claims["jti"].startswith("urn:uuid:")
-    assert "userRef" not in claims
+    # userRef goes too, with the same value, for a Helix from before appUserId.
+    assert claims["userRef"] == "user-42"
 
     # No label or return URL: neither is sent. user_ref (the earlier name) is sent as appUserId.
     second, c2 = client([Reply(201, answer)])
@@ -161,9 +163,9 @@ def test_connect_answers_already_connected_with_no_link_and_the_same_link_again_
     assert c.connect("github-app", ["repo:read:o/r"], "u")["outcome"] == ConnectOutcomes.LINK_REUSED == "link_reused"
     result = c.connect("github-app", ["repo:read:o/r"], "u")
     assert result["outcome"] == "already_connected" and "authorizationUrl" not in result
-    # A Helix from before outcomes: a link reads as a new one, none as connected.
+    # A Helix from before outcomes: an answer with no outcome reads as link_created, as in helix-sdk-js.
     assert c.connect("github-app", ["repo:read:o/r"], "u")["outcome"] == "link_created"
-    assert c.connect("github-app", ["repo:read:o/r"], "u")["outcome"] == "already_connected"
+    assert c.connect("github-app", ["repo:read:o/r"], "u")["outcome"] == "link_created"
 
 
 def test_app_user_id_takes_user_ref_as_its_earlier_name_and_refuses_two_different_ones_before_anything_is_sent() -> None:
@@ -180,7 +182,7 @@ def test_app_user_id_takes_user_ref_as_its_earlier_name_and_refuses_two_differen
         (lambda: c.connect("github-app", ["repo:read:o/r"], app_user_id="a", user_ref="b"), conflict),
         (lambda: c.connect("github-app", []), missing),
         (lambda: c.list(""), missing),
-        (lambda: c.get_token(connector="github-app"), missing),
+        (lambda: c.get_token(connector="github-app", scope=["repo:read:o/r"]), missing),
         (lambda: c.disconnect(connector="github-app", app_user_id="a", user_ref="b"), conflict),
         (lambda: tools(c, "a", user_ref="b"), conflict),
     ):
@@ -231,10 +233,12 @@ def test_get_token_runs_an_rfc_8693_exchange_with_the_resource_signed_in() -> No
         "grant": "urn:uuid:grant-1",
     }
 
-    # By user and connector: GitHub's resource is the default; no scope means the whole connection.
-    assert c.get_token(connector="github-app", app_user_id="user-42", label="work") == UpstreamToken(access_token="gho_2", expires_in=None, scopes=[])
+    # By user and connector: GitHub's resource is the default; several scopes go space-separated.
+    assert c.get_token(connector="github-app", app_user_id="user-42", label="work", scope=["repo:read:o/r", "repo:read:o/s"]) == UpstreamToken(
+        access_token="gho_2", expires_in=None, scopes=[]
+    )
     second = form_of(helix.calls[1])
-    assert "scope" not in second
+    assert second["scope"] == "repo:read:o/r repo:read:o/s"
     claims = signed(second["subject_token"])["claims"]
     assert {k: claims[k] for k in ("connector", "appUserId", "label", "resource")} == {
         "connector": "github-app",
@@ -247,7 +251,7 @@ def test_get_token_runs_an_rfc_8693_exchange_with_the_resource_signed_in() -> No
 
 def test_get_token_by_connection_id_with_no_resource_sends_none_so_helix_uses_the_connectors() -> None:
     helix, c = client([Reply(200, {"access_token": "ghs_1", "scope": "repo:read:o/r", "expires_in": True})])
-    assert c.get_token(connection="conn_1") == UpstreamToken(access_token="ghs_1", expires_in=None, scopes=["repo:read:o/r"])
+    assert c.get_token(connection="conn_1", scope=["repo:read:o/r"]) == UpstreamToken(access_token="ghs_1", expires_in=None, scopes=["repo:read:o/r"])
     form = form_of(helix.calls[0])
     assert "resource" not in form
     assert form["grant_type"] == TOKEN_EXCHANGE_GRANT_TYPE and form["requested_token_type"] == ACCESS_TOKEN_TYPE
@@ -259,7 +263,7 @@ def test_get_token_by_connection_id_with_no_resource_sends_none_so_helix_uses_th
 def test_get_token_needs_a_resource_for_a_connector_it_does_not_know_and_one_target() -> None:
     helix, c = client([])
     with pytest.raises(ConnectionFlowError) as refused:
-        c.get_token(connector="slack", app_user_id="u")
+        c.get_token(connector="slack", app_user_id="u", scope=["repo:read:o/r"])
     assert refused.value.reason == "connection_resource_required"
     with pytest.raises(ValueError, match="name the connection, or the connector"):
         c.get_token()
@@ -267,16 +271,20 @@ def test_get_token_needs_a_resource_for_a_connector_it_does_not_know_and_one_tar
         c.get_token(connection="c", connector="github-app", app_user_id="u")
     assert helix.calls == []
     by_user, c2 = client([Reply(200, {"access_token": "t"})])
-    c2.get_token(connector="github-app", user_ref="u")
+    c2.get_token(connector="github-app", user_ref="u", scope=["repo:read:o/r"])
     claims = signed(form_of(by_user.calls[0])["subject_token"])["claims"]
     assert "label" not in claims and claims["appUserId"] == "u"
     # A resource named for an unknown connector is used as given.
     named, c3 = client([Reply(200, {"access_token": "t"})])
-    c3.get_token(connector="slack", app_user_id="u", resource="https://slack.com/api")
+    c3.get_token(connector="slack", app_user_id="u", resource="https://slack.com/api", scope=["repo:read:o/r"])
     assert form_of(named.calls[0])["resource"] == "https://slack.com/api"
-    # An answer with no body at all still makes a token object (empty).
-    empty, c4 = client([Reply(200, None)])
-    assert c4.get_token(connection="c").access_token == ""
+    # An answer with no token is refused, never an empty token.
+    _, c4 = client([Reply(200, None), Reply(200, {}), Reply(200, {"access_token": ""}), Reply(200, {"access_token": 7}), Reply(200, bad_json=True)])
+    for _ in range(5):
+        with pytest.raises(ConnectionFlowError) as missing:
+            c4.get_token(connection="c", scope=["repo:read:o/r"])
+        assert (missing.value.reason, missing.value.helix_code, missing.value.http_status) == ("connection_refused", None, 502)
+        assert missing.value.message == "Helix answered the token request without an access token"
 
 
 def test_carries_helixs_refusal_with_its_fix_link_from_either_shape() -> None:
@@ -288,7 +296,7 @@ def test_carries_helixs_refusal_with_its_fix_link_from_either_shape() -> None:
         Reply(throws=OSError("ECONNREFUSED")),
     ])
     with pytest.raises(ConnectionFlowError) as first:
-        c.get_token(connection="conn_1", resource="https://api.github.com")
+        c.get_token(connection="conn_1", resource="https://api.github.com", scope=["repo:read:o/r"])
     assert (first.value.reason, first.value.helix_code, first.value.message, first.value.http_status, first.value.fix_url) == (
         "connection_refused",
         "connection_inactive",
@@ -443,7 +451,7 @@ def test_tools_list_connections_and_disconnect_connection_for_one_user_with_refu
         Reply(throws=OSError("offline")),
         Reply(403, {"error": {"code": "agent_inactive", "message": "The agent is revoked", "fixUrl": "https://app.helixid.dev/agents/x"}}),
     ])
-    list_tool, disconnect_tool = tools(c, "user-42")
+    list_tool, disconnect_tool, _ = tools(c, "user-42")
     assert (list_tool.name, disconnect_tool.name) == ("list_connections", "disconnect_connection")
     for tool in (list_tool, disconnect_tool):
         assert tool.input_schema["type"] == "object" and tool.input_schema["required"] == [] and tool.input_schema["additionalProperties"] is False
@@ -493,7 +501,7 @@ def test_disconnect_connection_with_no_service_named_disconnects_the_only_accoun
         # Helix unreachable while listing.
         Reply(503, {"error": {"code": "unavailable", "message": "down"}}),
     ])
-    _, disconnect_tool = tools(c, user_ref="user-42")
+    _, disconnect_tool, _ = tools(c, user_ref="user-42")
 
     gone = disconnect_tool.execute({})
     assert gone["ok"] is True and [entry["scopes"] for entry in gone["disconnected"]] == [["repo:write:o/r"], ["repo:read:o/r"]] and gone["upstreamRevoked"] is True
@@ -528,8 +536,134 @@ def test_tools_rethrow_what_is_not_a_helix_refusal() -> None:
         def disconnect(self, *args: Any, **kwargs: Any) -> Any:
             raise TypeError("bug")
 
-    list_tool, disconnect_tool = tools(Broken(HELIX, SIGNER, http=FakeHelix([])), "u")
+    list_tool, disconnect_tool, _ = tools(Broken(HELIX, SIGNER, http=FakeHelix([])), "u")
     with pytest.raises(TypeError, match="bug"):
         list_tool.execute({})
     with pytest.raises(TypeError, match="bug"):
         disconnect_tool.execute({"connector": "github-app"})
+
+    class BrokenConnect(ConnectionsClient):
+        def connect(self, *args: Any, **kwargs: Any) -> Any:
+            raise TypeError("bug")
+
+    with pytest.raises(TypeError, match="bug"):
+        tools(BrokenConnect(HELIX, SIGNER, http=FakeHelix([])), "u")[2].execute({"repository": "acme/api", "access": "read"})
+
+
+def test_every_connection_route_signs_user_ref_equal_to_app_user_id_for_an_older_helix() -> None:
+    revoked = {"connection": connection(status="revoked"), "upstreamRevoked": True}
+    link = {"outcome": "link_created", "connection": connection(status="pending"), "authorizationUrl": "x", "expiresAt": "y"}
+    helix, c = client([Reply(201, link), Reply(200, {"access_token": "t"}), Reply(200, {"connections": []}), Reply(200, revoked)])
+    c.connect("github-app", ["repo:read:o/r"], app_user_id="u_42")
+    c.get_token(connector="github-app", app_user_id="u_42", scope=["repo:read:o/r"])
+    c.list("u_42")
+    c.disconnect(connector="github-app", app_user_id="u_42")
+    both = {"appUserId": "u_42", "userRef": "u_42"}
+    every = [
+        signed(json.loads(helix.calls[0]["data"])["request"])["claims"],
+        signed(form_of(helix.calls[1])["subject_token"])["claims"],
+        signed(helix.calls[2]["headers"][SIGNED_REQUEST_HEADER])["claims"],
+        signed(helix.calls[3]["headers"][SIGNED_REQUEST_HEADER])["claims"],
+    ]
+    assert [{k: claims[k] for k in both} for claims in every] == [both] * 4
+
+
+def test_connect_reads_an_answer_with_no_outcome_as_link_created() -> None:
+    old = {"connection": connection(status="pending"), "authorizationUrl": "https://helix/consent?t=x", "expiresAt": "y"}
+    _, c = client([Reply(201, old), Reply(201, {"outcome": None, "connection": connection()}), Reply(201, bad_json=True)])
+    assert c.connect("github-app", ["repo:read:o/r"], "u") == {**old, "outcome": "link_created"}
+    assert c.connect("github-app", ["repo:read:o/r"], "u")["outcome"] == "link_created"
+    assert c.connect("github-app", ["repo:read:o/r"], "u") == {"outcome": "link_created"}
+
+
+def test_request_connection_gives_the_link_to_show_or_already_connected_and_never_a_token() -> None:
+    link = f"{HELIX}/v1/connections/conn_1/consent?t=page-token"
+    helix, c = client([
+        Reply(201, {"outcome": "link_created", "connection": connection(status="pending", account=None), "authorizationUrl": link, "expiresAt": "2026-11-28T10:10:00.000Z"}),
+        Reply(200, {"outcome": "link_reused", "connection": connection(id="conn_2", status="pending"), "authorizationUrl": link, "expiresAt": "2026-11-28T10:10:00.000Z"}),
+        Reply(200, {"outcome": "already_connected", "connection": connection(id="conn_3")}),
+        Reply(403, {"error": {"code": "capability_missing", "message": "The agent needs github:repo:write", "fixUrl": "https://app.helixid.dev/fix"}}),
+    ])
+    every = tools(c, "user-42")
+    assert [tool.name for tool in every] == ["list_connections", "disconnect_connection", "request_connection"]
+    request = every[2]
+    assert request.input_schema == {
+        "type": "object",
+        "properties": {
+            "repository": {"type": "string", "description": 'The GitHub repository, as owner/repo (e.g. "acme/api").'},
+            "access": {"type": "string", "enum": ["read", "write"], "description": '"read" to clone and fetch, "write" to also push.'},
+        },
+        "required": ["repository", "access"],
+        "additionalProperties": False,
+    }
+    assert request.description == (
+        "Connect the user's GitHub to this agent through Helix for one repository: read (clone, fetch) or write (also push). "
+        "Ask for write only when you need to push. "
+        'When the answer has status "link", show authorizationUrl to the user, ask them to open it, approve on Helix and sign in '
+        "at GitHub, and wait for them to say they are done before you use the repository; the link stops working at expiresAt. "
+        'When the answer has status "already_connected", the user already connected it: carry on, there is nothing for them to do.'
+    )
+
+    assert request.execute({"repository": "acme/api", "access": "read"}) == {
+        "ok": True,
+        "status": "link",
+        "authorizationUrl": link,
+        "expiresAt": "2026-11-28T10:10:00.000Z",
+        "connectionId": "conn_1",
+    }
+    sent = signed(json.loads(helix.calls[0]["data"])["request"])["claims"]
+    assert {k: sent[k] for k in ("connector", "scopes", "appUserId", "userRef")} == {
+        "connector": "github-app",
+        "scopes": ["repo:read:acme/api"],
+        "appUserId": "user-42",
+        "userRef": "user-42",
+    }
+    assert "returnUrl" not in sent
+    assert request(repository=" acme/api ", access="write") == {
+        "ok": True,
+        "status": "link",
+        "authorizationUrl": link,
+        "expiresAt": "2026-11-28T10:10:00.000Z",
+        "connectionId": "conn_2",
+    }
+    assert signed(json.loads(helix.calls[1]["data"])["request"])["claims"]["scopes"] == ["repo:write:acme/api"]
+    assert request.execute({"repository": "acme/api", "access": "read"}) == {"ok": True, "status": "already_connected", "connectionId": "conn_3"}
+    assert request.execute({"repository": "acme/api", "access": "write"}) == {
+        "ok": False,
+        "error": "capability_missing",
+        "message": "The agent needs github:repo:write",
+        "fixUrl": "https://app.helixid.dev/fix",
+    }
+    assert len(helix.calls) == 4
+
+    # Refused before anything is sent: no access, another access, no repository, not owner/repo.
+    assert request.execute({"repository": "acme/api"}) == {"ok": False, "error": "invalid_request", "message": 'access is "read" or "write"'}
+    assert request.execute({"repository": "acme/api", "access": "admin"}) == {"ok": False, "error": "invalid_request", "message": 'access is "read" or "write"'}
+    assert request.execute({"access": "read"}) == {"ok": False, "error": "invalid_scope", "message": "Not an owner/repo name: "}
+    assert request.execute({"repository": "nope", "access": "read"}) == {"ok": False, "error": "invalid_scope", "message": "Not an owner/repo name: nope"}
+    assert len(helix.calls) == 4
+
+
+def test_get_token_needs_a_scope_and_without_one_raises_scope_required_and_sends_nothing() -> None:
+    helix, c = client([Reply(200, {"access_token": "t"})])
+    targets: List[Dict[str, Any]] = [{"connection": "conn_1"}, {"connector": "github-app", "app_user_id": "u_42"}]
+    for target in targets:
+        for scope in (None, [], [""], ["  "], [7], "repo:read:o/r"):
+            with pytest.raises(ConnectionFlowError) as refused:
+                c.get_token(**target, scope=scope)  # type: ignore[arg-type]
+            assert (refused.value.reason, refused.value.helix_code, refused.value.http_status, refused.value.message) == (
+                "scope_required",
+                None,
+                400,
+                "Name the scope, e.g. repo:read:owner/repo",
+            )
+        with pytest.raises(ConnectionFlowError, match="Name the scope"):
+            c.get_token(**target)
+    # Checked before an unknown connector's resource and a user conflict.
+    with pytest.raises(ConnectionFlowError) as first:
+        c.get_token(connector="slack", app_user_id="a", user_ref="b")
+    assert first.value.reason == ConnectionReasons.SCOPE_REQUIRED == "scope_required"
+    assert helix.calls == []
+    c.get_token(connection="conn_1", scope=("repo:read:o/r",))
+    assert form_of(helix.calls[0])["scope"] == "repo:read:o/r"
+

@@ -6,6 +6,7 @@ the token itself. Against the stand-in Helix of test_connections."""
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -13,7 +14,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 import pytest
 
 from helix_sdk import custody
-from helix_sdk.connect_cli import _github_get, connector_id, connector_name, describe_refusal, run_connection_command, signer_from_env
+from helix_sdk.connect_cli import _github_get, connector_id, connector_name, describe_refusal, parse_timeout_seconds, run_connect, run_connection_command, signer_from_env
 from helix_sdk.connections import ConnectionsClient
 from helix_sdk.custody import HelixCustodialSigner
 from helix_sdk.crypto.jws import EnvSigner
@@ -66,7 +67,7 @@ def test_connect_prints_the_link_waits_gets_a_token_and_makes_one_read_only_gith
         "  https://helix/consent?t=x\n"
         "Waiting for the user to approve on Helix and sign in at GitHub...\n"
         "Connected: octocat.\n"
-        f"✓ The connection works: GitHub answered for acme/api with a token Helix minted for octocat ({SCOPE}).\n"
+        f"✓ The connection works: GitHub answered for acme/api with a read-only token Helix minted for octocat ({SCOPE}).\n"
     )
     assert TOKEN not in out + err
     # github means github-app; the repository and access make the scope; the token asked is narrowed to it.
@@ -86,10 +87,12 @@ def test_connect_already_connected_needs_no_link_or_wait_and_a_reused_link_says_
     assert code == 0
     assert out == (
         "Already connected: u_42 already lets this agent read and write acme/api. No link needed.\n"
-        "✓ The connection works: GitHub answered for acme/api with a token Helix minted for octocat (repo:write:acme/api).\n"
+        "✓ The connection works: GitHub answered for acme/api with a read-only token Helix minted for octocat (repo:read:acme/api).\n"
     )
     claims = signed(json.loads(helix.calls[0]["data"])["request"])["claims"]
     assert (claims["scopes"], claims["label"], claims["returnUrl"]) == (["repo:write:acme/api"], "work", "https://app.example/back")
+    # Write is asked of Helix, but the one GET is made with a read-only token.
+    assert form_of(helix.calls[1])["scope"] == "repo:read:acme/api"
     # Already connected: no status poll, straight to the token.
     assert [call["url"] for call in helix.calls] == [f"{HELIX}/v1/connections", f"{HELIX}/v1/token"]
 
@@ -98,7 +101,7 @@ def test_connect_already_connected_needs_no_link_or_wait_and_a_reused_link_says_
     assert code == 0
     assert out.startswith("The link from before is still waiting to let this agent read acme/api (it expires at soon):\n  https://same\n")
     assert "Connected: the GitHub account.\n" in out
-    assert "GitHub answered for acme/api with a token Helix minted for the GitHub account" in out
+    assert "GitHub answered for acme/api with a read-only token Helix minted for the GitHub account" in out
 
 
 def test_connect_reports_githubs_refusal() -> None:
@@ -127,6 +130,29 @@ def test_connect_checks_github_only_with_read_or_write_on_one_repository() -> No
     assert (code, err) == (1, '--access is read or write, not "admin"\n')
     code, _, err, _ = run(["connect", "github-app", "--repo", "not-a-repo", "--app-user-id", "u"], [])
     assert (code, err) == (1, "Helix refused: Not an owner/repo name: not-a-repo (invalid_scope)\n")
+    assert helix.calls == []
+
+
+def test_connect_refuses_a_timeout_that_is_not_a_whole_number_of_seconds_above_0(capsys: pytest.CaptureFixture[str]) -> None:
+    assert parse_timeout_seconds("30") == 30
+    assert parse_timeout_seconds(" 600 ") == 600
+    for bad in ("abc", "", "0", "-5", "1.5", "1e3", "30s", "99999999999999999999", "\u0663"):
+        with pytest.raises(argparse.ArgumentTypeError, match=f'--timeout is a whole number of seconds above 0, not "{bad}"'):
+            parse_timeout_seconds(bad)
+    # On the command line: argparse refuses it, and nothing runs.
+    for bad in ("abc", "0", "-5"):
+        with pytest.raises(SystemExit) as stopped:
+            custody._parser().parse_args(["connect", "github", "--repo", "acme/api", "--app-user-id", "u", f"--timeout={bad}"])
+        assert stopped.value.code == 2
+        assert f'--timeout is a whole number of seconds above 0, not "{bad}"' in capsys.readouterr().err
+    assert custody._parser().parse_args(["connect", "github", "--repo", "acme/api", "--app-user-id", "u"]).timeout == 600
+    # run_connect checks it too, before asking Helix anything.
+    helix = FakeHelix([])
+    client = ConnectionsClient(HELIX, SIGNER, http=helix, clock=lambda: NOW)
+    for bad in (0, -1, 1.5, "abc", True, None):
+        args = argparse.Namespace(connector="github", repo="acme/api", access="read", app_user_id="u", label=None, return_url=None, timeout=bad)
+        with pytest.raises(ValueError, match="--timeout is a whole number of seconds above 0"):
+            run_connect(args, client, GitHub(), lambda line: None)
     assert helix.calls == []
 
 
