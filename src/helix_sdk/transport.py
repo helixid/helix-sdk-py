@@ -56,7 +56,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional, Tuple
 
-from .consent import ConsentGrants, ConsentPrompt, call_with_consent
+from .consent import ConsentGrants, ConsentPrompt, app_user_label, call_with_consent
 from .crypto.jws import EnvSigner, Signer
 from .discovery import fetch_well_known_mcp, well_known_mcp_url
 from .needs_authorization import is_needs_authorization
@@ -157,9 +157,9 @@ class HelixTransport:
     - ``signer``: the agent's Signer. Default from the environment (``HELIX_AGENT_DID`` with ``HELIX_SIGNING_KEY``
       or ``HELIX_API_KEY``).
     - ``service_did``: the service's DID, when known already; default read from the service's ``/.well-known/mcp``.
-    - ``user``: the app's own label for the user the agent acts for: the grant is filed and found under it. Calls
-      the service accepts without consent need none; once it asks for user consent, a call without one fails
-      (``for_user_required``).
+    - ``app_user_id``: your app's own id for the user the agent acts for: the grant is filed and found under it.
+      Calls the service accepts without consent need none; once it asks for user consent, a call without one fails
+      (``for_user_required``). ``user`` is its earlier name and still works; both given, they must be the same.
     - ``grants``: where grants are kept; default one store per Signer.
     - ``on_authorization_required``: called with the consent link, besides the tool result that carries it.
     - ``require_signed_answers``: whether the service's answers must carry a signature that holds. Default: when
@@ -180,6 +180,7 @@ class HelixTransport:
         *,
         signer: Optional[Signer] = None,
         service_did: Optional[str] = None,
+        app_user_id: Optional[str] = None,
         user: Optional[str] = None,
         grants: Optional[ConsentGrants] = None,
         on_authorization_required: Optional[Callable[[ConsentPrompt], Any]] = None,
@@ -199,7 +200,7 @@ class HelixTransport:
         self._signer = signer
         self._service_did_option = service_did
         self._service_did: Optional[str] = None
-        self._user = user
+        self._user = app_user_label(app_user_id, user=user)
         self._grants = grants
         self._on_authorization_required = on_authorization_required
         self._require_signed_option = require_signed_answers
@@ -335,7 +336,7 @@ class HelixTransport:
                 send=send,
                 resolve_did=self._resolve_did,
                 grants=self._grants,
-                user=self._user,
+                app_user_id=self._user,
                 on_authorization_required=self._on_authorization_required,
                 wait_for_user=False,
                 http=self._http,
