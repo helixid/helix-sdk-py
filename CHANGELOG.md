@@ -1,5 +1,27 @@
 # Changelog
 
+## [6.1.0](https://github.com/helixid/helix-sdk-py/compare/helixid-sdk-py-v6.0.0...helixid-sdk-py-v6.1.0) (2026-12-15)
+
+
+### Features
+
+* app_user_id in the consent flow and the transport ([1343ee3](https://github.com/helixid/helix-sdk-py/commit/1343ee33aa7f3986c2c4e65601426f29e662f19b))
+* connections in Python, app_user_id, document size limit and helix connect ([637c1e1](https://github.com/helixid/helix-sdk-py/commit/637c1e1ea06d7b94c8d23d6e03d42b1f641e580a))
+* connections in Python: connect, wait, get_token, list, disconnect, chat tools and git_env ([079e9a5](https://github.com/helixid/helix-sdk-py/commit/079e9a5207b289203abae2c9e3c0cbf8e2533042))
+* helix connect, helix connections list and helix connections disconnect ([b1291a8](https://github.com/helixid/helix-sdk-py/commit/b1291a86179006af83304fcbc97c76a7872fbb89))
+* limit the size of documents from outside ([dc1af1e](https://github.com/helixid/helix-sdk-py/commit/dc1af1e948db506169b6ba383b2a7e9f917a5f24))
+* request_connection chat tool, required token scope and raw body size checks ([9de01e0](https://github.com/helixid/helix-sdk-py/commit/9de01e0f7c895f3106faa705b21cc5736f168da0))
+
+
+### Bug Fixes
+
+* **connections:** a signing failure is a connection error, returned by the chat tools ([5d66bf7](https://github.com/helixid/helix-sdk-py/commit/5d66bf7f95889a9979f5f545f109483101d6de72))
+
+
+### Documentation
+
+* Connect GitHub and the document size limit in the README ([f79ffe7](https://github.com/helixid/helix-sdk-py/commit/f79ffe75afc37710edc8ba6877240d7ae282f0f8))
+
 ## [6.0.0](https://github.com/helixid/helix-sdk-py/compare/helixid-sdk-py-v5.0.0...helixid-sdk-py-v6.0.0) (2026-12-08)
 
 
