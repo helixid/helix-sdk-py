@@ -12,7 +12,6 @@ Nothing here reads a Helix database (stories rule 4). Mirrors helix-sdk-js
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Any, Callable, Dict, List, Mapping, Optional
 from urllib.parse import unquote_to_bytes
@@ -20,6 +19,7 @@ from urllib.request import Request, urlopen
 
 from ..crypto.jws import base64url_decode_strict, base64url_encode, verification_method_to_jwk
 from ..crypto.common import base58btc_decode
+from ..document_limits import DocumentTooLargeError, parse_json_document, read_document_bytes
 from .rotation import RotationSequenceGuard
 
 _ED25519_MULTICODEC = b"\xed\x01"
@@ -103,10 +103,12 @@ def did_web_document_url(did: str) -> Optional[str]:
 
 
 def _default_fetch(url: str) -> Any:
+    """The raw body at ``url`` (bytes), read only up to just past the document size limit; the resolver measures and
+    parses it."""
     if not url.startswith("https://"):
         raise ValueError("only https: URLs are fetched")
     with urlopen(Request(url, headers={"accept": "application/json"}), timeout=5) as response:  # noqa: S310 - https only
-        return json.loads(response.read().decode("utf-8"))
+        return read_document_bytes(response.read, declared_length=response.headers.get("content-length"))
 
 
 def create_did_resolver(
@@ -114,7 +116,9 @@ def create_did_resolver(
     rewrite_url: Optional[Callable[[str], str]] = None,
     sequence_guard: Optional[RotationSequenceGuard] = None,
 ) -> Callable[[str], Optional[Mapping[str, Any]]]:
-    """A ``resolve_did`` seam: did:key offline, did:web through ``fetch_json`` (``url -> parsed JSON``).
+    """A ``resolve_did`` seam: did:key offline, did:web through ``fetch_json`` (``url -> parsed JSON``, or the raw body
+    as ``bytes``). A document over the document size limit (measured on the raw body, before it is parsed)
+    resolves to None, as one whose ``id`` is not the DID does.
 
     Story C-E point 2: a did:web document whose ``rotationSequence`` is lower
     than one this resolver has seen raises StaleDidDocumentError. Default a
@@ -129,7 +133,10 @@ def create_did_resolver(
         url = did_web_document_url(did)
         if url is None:
             return None
-        document = do_fetch(rewrite_url(url) if rewrite_url else url)
+        try:
+            document = parse_json_document(do_fetch(rewrite_url(url) if rewrite_url else url))
+        except DocumentTooLargeError:
+            return None
         if not isinstance(document, Mapping) or document.get("id") != did:
             return None
         guard.assert_current(did, document)

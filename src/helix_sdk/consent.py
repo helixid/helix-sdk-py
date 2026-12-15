@@ -82,22 +82,34 @@ class ConsentReasons:
     UNREACHABLE = "consent_unreachable"
     #: The Helix a challenge names is not the one the service's DID document names.
     HELIX_URL_MISMATCH = "helix_url_mismatch"
-    #: The service asked for user consent, and the agent gave no label for the person it acts for.
+    #: The service asked for user consent, and the agent gave no ``app_user_id`` for the person it acts for.
     FOR_USER_REQUIRED = "for_user_required"
+    #: ``app_user_id`` and an earlier name of it (``for_user``, ``user``) were given with different values.
+    APP_USER_ID_CONFLICT = "app_user_id_conflict"
 
 
 #: What a ConsentFlowError with reason ``for_user_required`` says.
 FOR_USER_REQUIRED_MESSAGE = (
-    "for_user is required when the service asks for user consent: it is the agent's own label for the person, "
+    "app_user_id is required when the service asks for user consent: it is your app's own id for the person, "
     "used to file and find the grant"
 )
 
 
 def _require_for_user(for_user: Any) -> str:
-    """The label as given; a ConsentFlowError (``for_user_required``) when there is none."""
+    """The id as given; a ConsentFlowError (``for_user_required``) when there is none."""
     if not isinstance(for_user, str) or for_user == "":
         raise ConsentFlowError(ConsentReasons.FOR_USER_REQUIRED, FOR_USER_REQUIRED_MESSAGE, 400)
     return for_user
+
+
+def app_user_label(app_user_id: Optional[str] = None, for_user: Optional[str] = None, user: Optional[str] = None) -> Optional[str]:
+    """The app's own id for the person: ``app_user_id``, or one of its earlier names, ``for_user`` and ``user``; None
+    when none is given. Given under several names with different values, a ConsentFlowError
+    (``app_user_id_conflict``)."""
+    given = [value for value in (app_user_id, for_user, user) if value is not None]
+    if any(value != given[0] for value in given):
+        raise ConsentFlowError(ConsentReasons.APP_USER_ID_CONFLICT, "app_user_id and for_user (its earlier name) differ: give app_user_id only", 400)
+    return given[0] if given else None
 
 
 Http = Any
@@ -170,7 +182,8 @@ def _refusal(reason: str, what: str, status: int, body: Any) -> ConsentFlowError
     error = body.get("error") if isinstance(body, Mapping) else None
     code = error.get("code") if isinstance(error, Mapping) else None
     message = error.get("message") if isinstance(error, Mapping) else None
-    return ConsentFlowError(reason, f"{what}: {code or status} {message or ''}".strip(), status, code if isinstance(code, str) else None)
+    fix_url = error.get("fixUrl") if isinstance(error, Mapping) and isinstance(error.get("fixUrl"), str) and error.get("fixUrl") else None
+    return ConsentFlowError(reason, f"{what}: {code or status} {message or ''}".strip(), status, code if isinstance(code, str) else None, fix_url)
 
 
 def _trim(url: str) -> str:
@@ -463,18 +476,19 @@ def find_challenge_consent(
     service_did: str,
     helix_consent: Mapping[str, str],
     *,
-    for_user: str,
+    app_user_id: Optional[str] = None,
+    for_user: Optional[str] = None,
     http: Optional[Http] = None,
     now: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """Agent side: ``POST /v1/consent/challenges``, the state of the consent request the service made for this
     challenge (pending, approved with the grant, denied, expired), in a request the agent signs: only the agent the
     request names may read it. ``helix_consent`` is the challenge's ``{"helixUrl", "ref"}`` (its Helix already checked
-    with :func:`verify_service_helix`). ``for_user`` (required) is the agent's own label for the person: Helix files an
+    with :func:`verify_service_helix`). ``app_user_id`` (required) is your app's own id for the person: Helix files an
     approved grant under it (a salted hash), to give it back after a restart (:func:`find_filed_consent_grants`); none
-    raises ConsentFlowError ``for_user_required`` before anything is sent. None while there is none yet: the user has
-    not logged in at the service."""
-    label = _require_for_user(for_user)
+    raises ConsentFlowError ``for_user_required`` before anything is sent. ``for_user`` is its earlier name. None while
+    there is none yet: the user has not logged in at the service."""
+    label = _require_for_user(app_user_label(app_user_id, for_user))
     audience = f"{_trim(helix_consent['helixUrl'])}/v1/consent/challenges"
     body = {"serviceDid": service_did, "challengeRef": helix_consent["ref"], "forUser": label}
     response = _post(http, audience, _signed_request(body, signer, CONSENT_LOOKUP_TYP, audience, now if now is not None else time.time()))
@@ -491,7 +505,8 @@ def await_challenge_consent(
     service_did: str,
     helix_consent: Mapping[str, str],
     *,
-    for_user: str,
+    app_user_id: Optional[str] = None,
+    for_user: Optional[str] = None,
     http: Optional[Http] = None,
     interval_seconds: float = 1.0,
     timeout_seconds: float = 300.0,
@@ -500,11 +515,11 @@ def await_challenge_consent(
     """Agent side: waits until the user decided on the request made for this challenge, and returns
     ``{consentId, hop, helixUrl}`` once the grant is checked. Raises when the user declined (at once), the request
     expired, or the time ran out. Also how a reused grant arrives: the service answered the request with it straight
-    away. ``for_user`` (required): as for :func:`find_challenge_consent`."""
-    _require_for_user(for_user)
+    away. ``app_user_id`` (required; ``for_user`` is its earlier name): as for :func:`find_challenge_consent`."""
+    label = _require_for_user(app_user_label(app_user_id, for_user))
     deadline = time.time() + timeout_seconds
     while True:
-        result = find_challenge_consent(signer, service_did, helix_consent, for_user=for_user, http=http)
+        result = find_challenge_consent(signer, service_did, helix_consent, app_user_id=label, http=http)
         status = result.get("status") if result is not None else None
         if result is not None and status == "approved" and result.get("hop") is not None and result.get("consentId") is not None:
             hop = verify_consent_hop(result["hop"], signer.did, service_did)
@@ -520,20 +535,21 @@ def find_filed_consent_grants(
     helix_url: str,
     signer: Signer,
     service_did: str,
-    for_user: str,
+    app_user_id: Optional[str] = None,
     *,
+    for_user: Optional[str] = None,
     http: Optional[Http] = None,
     now: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
-    """Agent side: the live grants at ``service_did`` this agent filed at Helix under its label for a person
-    (``POST /v1/consent/grants`` with ``{serviceDid, forUser}``), newest first, each checked like a new one
-    (:func:`verify_consent_hop`); one that does not pass is left out. ``helix_url`` is the service's Helix (from its
-    checked challenge); ``signer`` the agent's Signer: only grants given to it come back. How an agent gets a
-    person's grant back after a restart, with nothing kept on disk."""
-    _require_for_user(for_user)
+    """Agent side: the live grants at ``service_did`` this agent filed at Helix under your app's own id for a person,
+    ``app_user_id`` (``for_user`` is its earlier name) (``POST /v1/consent/grants`` with ``{serviceDid, forUser}``),
+    newest first, each checked like a new one (:func:`verify_consent_hop`); one that does not pass is left out.
+    ``helix_url`` is the service's Helix (from its checked challenge); ``signer`` the agent's Signer: only grants given
+    to it come back. How an agent gets a person's grant back after a restart, with nothing kept on disk."""
+    label = _require_for_user(app_user_label(app_user_id, for_user))
     now_s = now if now is not None else time.time()
     audience = f"{_trim(helix_url)}/v1/consent/grants"
-    response = _post(http, audience, _signed_request({"serviceDid": service_did, "forUser": for_user}, signer, CONSENT_LOOKUP_TYP, audience, now_s))
+    response = _post(http, audience, _signed_request({"serviceDid": service_did, "forUser": label}, signer, CONSENT_LOOKUP_TYP, audience, now_s))
     answer = _body(response)
     if response.status_code >= 300:
         raise _refusal(ConsentReasons.LOOKUP_REFUSED, "Helix refused the grant lookup", response.status_code, answer)
@@ -728,6 +744,7 @@ def call_with_consent(
     send: Callable[[Dict[str, Any]], Any],
     resolve_did: DidResolver,
     grants: Optional[ConsentGrants] = None,
+    app_user_id: Optional[str] = None,
     for_user: Optional[str] = None,
     user: Optional[str] = None,
     on_authorization_required: Optional[Callable[[ConsentPrompt], Any]] = None,
@@ -744,7 +761,7 @@ def call_with_consent(
        one. A grant the service refuses is forgotten and the call is sent once more without it.
     2. When the service answers ``needs_authorization``, its signature on that answer is checked first. A
        challenge that starts at the service (``helixConsent``) names its Helix, accepted only when the service's
-       DID document agrees (:func:`verify_service_helix`); with ``for_user``, a grant the agent filed there under
+       DID document agrees (:func:`verify_service_helix`); with ``app_user_id``, a grant the agent filed there under
        that label that covers the request is used with no prompt (:func:`find_filed_consent_grants`). For a Helix
        consent page link, Helix is asked for a grant the user already gave that covers the request (a restart
        loses nothing).
@@ -758,12 +775,13 @@ def call_with_consent(
     JSON-RPC ``result``; it raises when the service refuses the call, and an exception whose ``status``,
     ``http_status`` or ``status_code`` is 401 or 403 is read as "the service refused the grant". ``resolve_did``
     resolves the service's DID document, to check its signature on a consent challenge. ``grants`` is the in-memory
-    cache of grants, one per agent process (default: a cache kept for this Signer). ``for_user`` is the agent's own
-    label for the person it acts for: each grant is kept under (this person, this service), sent on later calls
-    until it ends, and filed at Helix under this label (a salted hash) when picked up, so it comes back after a
-    restart. A grant filed under another label, or under none, is never used for this person. Calls the service accepts
+    cache of grants, one per agent process (default: a cache kept for this Signer). ``app_user_id`` is your app's own
+    id for the person the agent acts for: each grant is kept under (this person, this service), sent on later calls
+    until it ends, and filed at Helix under this id (a salted hash) when picked up, so it comes back after a
+    restart. A grant filed under another id, or under none, is never used for this person. Calls the service accepts
     without consent need none; once it asks for user consent, none raises ConsentFlowError ``for_user_required``
-    before anything else is done. ``user`` is the same (its earlier name) and counts as the label.
+    before anything else is done. ``for_user`` and ``user`` are its earlier names and still count; given together,
+    they must be the same (ConsentFlowError ``app_user_id_conflict`` otherwise).
     ``timeout_seconds`` is how long to wait for the user. ``clock`` answers seconds since the epoch.
 
     Returns :class:`CalledWithConsent` (``status`` ``ok``) or :class:`AuthorizationRequired` (``status``
@@ -771,7 +789,7 @@ def call_with_consent(
     what ``send`` raises when the service refuses the call itself."""
     now = clock if clock is not None else time.time
     store = grants if grants is not None else _grants_of(signer, clock)
-    label = for_user if for_user is not None else user
+    label = app_user_label(app_user_id, for_user, user)
     key = ConsentGrantKey(service_did, label)
     agent_did = signer.did
 
@@ -796,7 +814,7 @@ def call_with_consent(
     def answer_to(prompt: ConsentPrompt) -> Optional[Dict[str, Any]]:
         # Where the user's answer to ``prompt`` is read: the request made for the challenge, or (a Helix page link) that request.
         if prompt.helix_consent is not None:
-            return find_challenge_consent(signer, service_did, prompt.helix_consent, for_user=_require_for_user(label), http=http, now=now())
+            return find_challenge_consent(signer, service_did, prompt.helix_consent, app_user_id=_require_for_user(label), http=http, now=now())
         return fetch_consent_result(prompt.authorization_url, http)
 
     held = store.get(key)
@@ -877,7 +895,7 @@ def call_with_consent(
                 signer,
                 service_did,
                 prompt.helix_consent,
-                for_user=person,
+                app_user_id=person,
                 http=http,
                 interval_seconds=interval_seconds,
                 timeout_seconds=timeout_seconds,

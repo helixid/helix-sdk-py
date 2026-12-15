@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, List, Mapping, Optional, Union
 
 from ..credentials import issuer_of, parse_date_time, window_verdict
+from ..document_limits import document_too_large_message, is_document_too_large
 from .codes import ReasonCodes
 
 MAX_STATUS_LIST_BYTES = 16 * 1024 * 1024
@@ -83,6 +84,8 @@ def read_status_bit(bits: bytes, index: int) -> Optional[int]:
 
 def decode_status_list_credential(value: Any, fresh: bool = True) -> StatusListRead:
     """A fetched status-list credential decoded to a read; Bitstring v1.0 window first, VC 1.1 as the fallback."""
+    if is_document_too_large(value):
+        raise ValueError(document_too_large_message("the status list"))
     if not isinstance(value, Mapping):
         raise ValueError("status list is not an object")
     subject = value.get("credentialSubject")

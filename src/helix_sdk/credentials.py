@@ -43,6 +43,7 @@ from .crypto.jcs import canonicalize
 from .crypto.jws import Signer, base64url_decode_strict, select_assertion_method, verification_method_to_jwk
 from .errors import InvalidJWSError
 from .key_validity import key_validity_problem, proof_time
+from .document_limits import document_too_large_message, is_document_too_large
 from .crypto.common import base58btc_decode, base58btc_encode
 
 VC_V2_CONTEXT = "https://www.w3.org/ns/credentials/v2"
@@ -264,9 +265,13 @@ def _validate_at(root: Mapping[str, Any], schema: Mapping[str, Any], value: Any,
             out.append(SchemaViolation(path, f"matches {passing} oneOf alternatives, expected exactly one"))
 
 
-def validate_json_schema(schema: Mapping[str, Any], value: Any) -> List[SchemaViolation]:
-    """Every way ``value`` breaks ``schema``; empty when it conforms."""
+def validate_json_schema(schema: Mapping[str, Any], value: Any, max_document_bytes: Optional[int] = None) -> List[SchemaViolation]:
+    """Every way ``value`` breaks ``schema``; empty when it conforms. A value over the document size limit
+    (``max_document_bytes``, else the process-wide one, 1 MiB by default) is one violation at ``$``, and nothing else
+    is read."""
     assert_supported_schema(schema)
+    if is_document_too_large(value, max_document_bytes):
+        return [SchemaViolation("$", document_too_large_message("the document", max_document_bytes))]
     out: List[SchemaViolation] = []
     _validate_at(schema, schema, value, "$", out)
     return out

@@ -216,6 +216,13 @@ def test_withdraw_consent_signs_as_the_service() -> None:
     with pytest.raises(ConsentFlowError) as error:
         withdraw_consent(HELIX, SERVICE_SIGNER, "c1", http=FakeHelix({}), now=time.time())
     assert error.value.reason == "consent_withdrawal_refused"
+    assert error.value.fix_url is None and "fixUrl" not in (error.value.details or {})
+    # A refusal with an obvious fix in the console carries the link through.
+    unverified = FakeHelix({f"POST {HELIX}/v1/consent/withdrawals": lambda body: Response(403, {"error": {"code": "EMAIL_NOT_VERIFIED", "message": "Verify your email", "fixUrl": "https://app.helixid.dev/account/verify-email"}})})
+    with pytest.raises(ConsentFlowError) as fixable:
+        withdraw_consent(HELIX, SERVICE_SIGNER, "c1", http=unverified)
+    assert (fixable.value.helix_code, fixable.value.fix_url) == ("EMAIL_NOT_VERIFIED", "https://app.helixid.dev/account/verify-email")
+    assert fixable.value.details == {"reason": "consent_withdrawal_refused", "helixCode": "EMAIL_NOT_VERIFIED", "fixUrl": "https://app.helixid.dev/account/verify-email"}
 
 
 def test_consent_result_url() -> None:
@@ -909,6 +916,34 @@ def test_call_with_consent_files_the_grant_under_the_agents_label_for_the_person
     assert {k: lookups[-1][k] for k in ("serviceDid", "challengeRef", "forUser")} == {"serviceDid": SERVICE, "challengeRef": REF, "forUser": "traveller-ada"}
 
 
+def test_app_user_id_is_the_name_for_the_person_and_for_user_and_user_stay_as_its_earlier_names() -> None:
+    grant = hop()
+    shop = at_shop([grant["id"]])
+    helix = FakeHelix({GRANTS_ROUTE: lambda body: Response(200, {"grants": []}), CHALLENGES_ROUTE: lambda body: result_of("approved", grant)})
+    grants = ConsentGrants()
+    result = call_with_consent(CALL, **NAMED, send=shop.send, http=helix, grants=grants, app_user_id="traveller-ada")
+    assert result.status == "ok"
+    # Filed and kept under the app's id for the person; on the wire it is still forUser, which every Helix reads.
+    lookups = [claims_of(call["request"]) for call in helix.calls if call["url"].endswith("/v1/consent/challenges")]
+    assert lookups[-1]["forUser"] == "traveller-ada"
+    assert grants.get(ConsentGrantKey(SERVICE, "traveller-ada")) is not None
+    # The same value under two names is one person; two values are refused before anything is sent.
+    before = len(helix.calls)
+    assert call_with_consent(CALL, **NAMED, send=shop.send, http=helix, grants=grants, app_user_id="traveller-ada", for_user="traveller-ada", user="traveller-ada").status == "ok"
+    for names in ({"app_user_id": "ada", "for_user": "grace"}, {"app_user_id": "ada", "user": "grace"}, {"for_user": "ada", "user": "grace"}):
+        with pytest.raises(ConsentFlowError) as conflict:
+            call_with_consent(CALL, **NAMED, send=shop.send, http=helix, grants=grants, **names)  # type: ignore[arg-type]
+        assert (conflict.value.reason, conflict.value.http_status, str(conflict.value)) == ("app_user_id_conflict", 400, "app_user_id and for_user (its earlier name) differ: give app_user_id only")
+    with pytest.raises(ConsentFlowError, match="app_user_id and for_user"):
+        find_challenge_consent(AGENT_SIGNER, SERVICE, CONSENT, app_user_id="ada", for_user="grace", http=helix)
+    assert len(helix.calls) == before
+    # The lookups take it too.
+    filed = FakeHelix({GRANTS_ROUTE: lambda body: Response(200, {"grants": [grant] if claims_of((body or {})["request"])["forUser"] == "ada" else []})})
+    assert [found["id"] for found in find_filed_consent_grants(HELIX, AGENT_SIGNER, SERVICE, app_user_id="ada", http=filed)] == [grant["id"]]
+    assert [found["id"] for found in find_filed_consent_grants(HELIX, AGENT_SIGNER, SERVICE, for_user="ada", http=filed)] == [grant["id"]]
+    assert consent_module.app_user_label() is None
+
+
 def test_call_with_consent_after_a_restart_uses_the_grant_filed_under_the_same_label_never_another_or_an_unlabelled_one() -> None:
     grant = hop()
     shop = at_shop([grant["id"]])
@@ -1002,10 +1037,11 @@ def test_the_lookups_that_start_or_wait_on_consent_need_the_label_and_send_nothi
         lambda: find_challenge_consent(AGENT_SIGNER, SERVICE, CONSENT, for_user=None, http=helix),  # type: ignore[arg-type]
         lambda: await_challenge_consent(AGENT_SIGNER, SERVICE, CONSENT, for_user="", http=helix),
         lambda: find_filed_consent_grants(HELIX, AGENT_SIGNER, SERVICE, "", http=helix),
+        # app_user_id, the name for_user is an earlier name of, left out altogether
+        lambda: await_challenge_consent(AGENT_SIGNER, SERVICE, CONSENT, http=helix),
+        lambda: find_challenge_consent(AGENT_SIGNER, SERVICE, CONSENT, app_user_id="", http=helix),
     ):
         with pytest.raises(ConsentFlowError) as refused:
             refused_call()
         assert refused.value.reason == "for_user_required"
-    with pytest.raises(TypeError):
-        await_challenge_consent(AGENT_SIGNER, SERVICE, CONSENT, http=helix)  # type: ignore[call-arg]
     assert helix.calls == []

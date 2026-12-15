@@ -36,6 +36,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from .credentials import build_delegation_hop, first_link_input, sign_data_integrity
 from .crypto.jws import Signer, sign_jws
 from .custody import HelixCustodialSigner
+from .document_limits import DocumentTooLargeError, response_json_document
 from .entity_card import card_endpoint_of
 from .verifier.attestation import whole_number
 from .verifier.resolve import create_did_resolver
@@ -98,12 +99,17 @@ def card_depth_limit(card: Any, did: str) -> Optional[int]:
 
 
 def _default_card_resolver(http: Http) -> Callable[[str], Any]:
-    """The card a DID's document points to, read over ``http``; None when it points to none or the card is not
-    served."""
+    """The card a DID's document points to, read over ``http``; None when it points to none, or the card is not served
+    or is over the document size limit (measured on the raw body, before it is parsed)."""
 
     def fetch_json(url: str) -> Any:
         response = http.get(url, timeout=10)
-        return response.json() if response.status_code < 300 else None
+        if response.status_code >= 300:
+            return None
+        try:
+            return response_json_document(response)
+        except DocumentTooLargeError:
+            return None
 
     resolve_did = create_did_resolver(fetch_json)
 

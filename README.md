@@ -188,20 +188,225 @@ result = kyaos.consent.call_with_consent(
     service_did=os.environ["TARGET_SERVICE"],
     send=send,
     resolve_did=resolve_did,  # resolves the service's DID document
-    for_user="ada",           # your own label for the user: required once the service asks for consent
+    app_user_id="ada",        # your app's own id for the user: required once the service asks for consent
     on_authorization_required=lambda prompt: print(f"Open {prompt.authorization_url} to allow this"),
 )
 ```
 
 There is no chain file to create or keep. The grant is held in memory per
-user and service, and filed at Helix under `for_user` when the agent picks it
-up. After a restart the SDK reads it back from Helix, under that label, the
-first time the service asks. Calls a service accepts without consent need no
-`for_user`; once a service asks for user consent, a call without one raises
+user and service, and filed at Helix under `app_user_id` when the agent picks it
+up. After a restart the SDK reads it back from Helix, under that id, the
+first time the service asks. `for_user` and `user`, its earlier names, still
+work; given together, they must be the same. Calls a service accepts without consent need no
+`app_user_id`; once a service asks for user consent, a call without one raises
 `ConsentFlowError` with reason `for_user_required`. A grant is never renewed: when it ends, or the user
 withdraws it, the user is asked again. Pass `wait_for_user=False` to get a
 result with `status == "authorization_required"` and the `authorization_url`
 back at once; the next call picks the grant up after the user approved.
+
+## Connect GitHub
+
+An agent can get a user's GitHub token through Helix, for the repositories
+the user allowed.
+
+**What you need.** Only an agent. You don't need a service of your own, a
+service API key or a request-proof gate. The agent's base visa must carry
+`github:repo:read`, `github:repo:write` or both:
+
+- `repo:read:owner/repo` is covered by either one.
+- `repo:write:owner/repo` needs `github:repo:write`.
+
+GitHub connects through Helix's GitHub App, the `github-app` connector, with
+the permissions contents (read and write) and metadata (read). Every token is
+narrowed to the repositories and access the user allowed.
+
+**Environment.** `HELIX_AGENT_DID` and `HELIX_API_KEY` (Helix holds the
+agent's key), both from the console.
+
+**Who the user is.** `app_user_id` is your app's own id for the person. Helix doesn't create an account for them, it only remembers which GitHub account they linked.
+A connection is that link: one person, through your agent, to one GitHub
+account, with the access they approved. (`user_ref`, its earlier name, still
+works; given together, they must be the same. The SDK signs `userRef` with the
+same value next to `appUserId`, so a Helix server from before `appUserId`
+reads the user too.)
+
+```python
+from helix_sdk import HelixCustodialSigner, kyaos
+
+# Reads HELIX_AGENT_DID and HELIX_API_KEY.
+signer = HelixCustodialSigner()
+connections = kyaos.connections.create_connections_client("https://api.helixid.dev", signer)
+app_user_id = "u_42"  # your app's own id for the person
+scope = kyaos.connections.repo_scope("read", "octo-org/website")
+
+# 1. Ask. Helix answers with a link for the user, or says they are already connected.
+started = connections.connect("github-app", [scope], app_user_id=app_user_id)
+if started["outcome"] == "already_connected":
+    print("Already connected")
+else:
+    print(f"Open {started['authorizationUrl']} to connect your GitHub")
+
+# 2. Wait while the user approves, signs in at GitHub and installs Helix's GitHub App on the repository.
+#    Already connected, it returns at once.
+connection = connections.wait_until_active(started)
+
+# 3. Get a token each time you need one, naming its scope. Don't store it.
+token = connections.get_token(connection=connection["id"], scope=[scope])
+
+# 4. Use it. GitHub refuses anything outside octo-org/website, read only.
+import requests
+readme = requests.get(
+    "https://api.github.com/repos/octo-org/website/readme",
+    headers={"authorization": f"Bearer {token.access_token}", "accept": "application/vnd.github.raw"},
+    timeout=30,
+)
+```
+
+`get_token` also takes `connector="github-app", app_user_id=...` in place of
+`connection=`: Helix then uses the newest of the user's connections that
+covers `scope`.
+
+**A token names its scope.** `get_token` needs `scope` (for example
+`[repo_scope("read", "acme/api")]`). Without one it raises
+`ConnectionFlowError` with reason `scope_required` ("Name the scope, e.g.
+repo:read:owner/repo") and sends nothing; Helix refuses a token request
+without a scope too.
+
+**What `connect` answers.** `outcome` is one of:
+
+- `link_created`: a new link. Show `authorizationUrl` to the user.
+- `link_reused`: a link for the same request (connector, user, label, scopes
+  and return URL) is still waiting. You get the same `authorizationUrl` again,
+  so asking twice never sends the user two links.
+- `already_connected`: an active connection already covers everything you
+  asked. There is no link and nothing for the user to do.
+
+An answer with no `outcome` (a Helix server from before outcomes) reads as
+`link_created`.
+
+A link nobody finishes expires after 10 minutes. Any GitHub token it picked
+up on the way is revoked at GitHub and deleted.
+
+**Read and write also covers read.** A connection the user approved for read
+and write serves read requests too. A read request gets a read-only token.
+
+**Return URL.** Pass `return_url` to `connect` to send the user back to your
+app after they approve or decline, with `?connection=<id>&status=active` (or
+`denied`). It must be one of the agent's allowed return URLs, which the
+owner lists in the console on the agent's page. Confirm with
+`connections.status(id)`: don't trust the query string. Without one, poll
+with `wait_until_active`.
+
+**Refusals.** A refusal is a `ConnectionFlowError` with Helix's code in
+`helix_code`. When the agent's owner can fix it in the console, `fix_url`
+links there: a missing scope goes to the agent's Connectors section, a
+revoked agent to the agent's page, a revoked connection to Linked accounts,
+and an unverified email to the verify page.
+
+A request the agent's signer could not sign is a `ConnectionFlowError` too,
+and nothing is sent. With a Helix-held key, when Helix refuses to sign (a
+wrong API key, say), the reason is `connection_refused` and `helix_code` is
+the signing API's code, such as `ACCESS_TOKEN_INVALID`. Any other signing
+failure, for example Helix not answering, is reason `signing_failed`. The
+chat tools return both to the model as `{"ok": False, ...}`.
+
+```python
+from helix_sdk.errors import ConnectionFlowError
+
+try:
+    connections.get_token(connection=connection["id"], scope=[scope])
+except ConnectionFlowError as error:
+    print(f"Helix refused: {error.message} ({error.helix_code or error.reason})")
+    if error.fix_url:
+        print(f"Fix it here: {error.fix_url}")
+```
+
+### Use the token with `git` and `gh`
+
+Get one token per action, and never reuse it.
+
+- `git`: pass the token as a per-command HTTP header, never in the remote URL
+  or `.git/config`.
+- `gh`: pass it as `GH_TOKEN`.
+- The GitHub API: send `Authorization: Bearer <token>`.
+
+`kyaos.connections.git_env(token)` returns the environment for both: a
+per-command `http.https://github.com/.extraheader` through
+`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0`, and
+`GH_TOKEN`. Merge it over your own environment for one command. It sets
+`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`, so if your
+environment already passes git config through those variables, the merge
+replaces them.
+
+```python
+import os, subprocess
+
+token = connections.get_token(connection=connection["id"], scope=[scope])
+env = {**os.environ, **kyaos.connections.git_env(token)}
+subprocess.run(["git", "clone", "https://github.com/octo-org/website.git"], env=env, check=True)
+subprocess.run(["gh", "pr", "list", "--repo", "octo-org/website"], env=env, check=True)
+```
+
+**Chat agents.** `kyaos.connections.tools(connections, app_user_id)` gives
+three ready-made tools for the agent's model, in this order:
+`list_connections`, `disconnect_connection` and `request_connection`. Each has
+`name`, `description`, `input_schema` (JSON Schema; `to_dict()` is an
+Anthropic tool definition) and `execute(arguments)`. With them, a user can say
+"connect my GitHub for acme/api" or "disconnect my GitHub": when the user
+names no service to disconnect and has exactly one connected account, that
+one is disconnected; with several, the tool lists them so the model can ask
+which. A refusal comes back to the model as
+`{"ok": False, "error", "message", "fixUrl"?}`.
+
+`request_connection` takes `{"repository": "owner/repo", "access": "read" | "write"}`
+and calls `connect` for the `github-app` connector. It answers with the link
+for the user, or with "already connected". It never returns a token:
+
+```python
+{"ok": True, "status": "link", "authorizationUrl": ..., "expiresAt": ..., "connectionId": ...}  # link_created or link_reused
+{"ok": True, "status": "already_connected", "connectionId": ...}
+```
+
+Its description tells the model to show the link to the user and wait for
+them, and that `already_connected` means carry on.
+
+**From the command line.** `helix connect github --repo acme/api --access read --app-user-id u_42`
+checks a connection end to end with no code. It prints the link or "already
+connected", waits for the user, makes one harmless GitHub call with a
+read-only token (also for `--access write`), and prints success or Helix's refusal with its fix link. It never prints the
+token. `helix connections list` and `helix connections disconnect` do the
+rest:
+
+```bash
+helix connect github --repo acme/api --access read --app-user-id u_42
+helix connections list --app-user-id u_42
+helix connections disconnect --app-user-id u_42 --connector github   # or --connection <id>
+```
+
+They run as the agent (`HELIX_AGENT_DID` with `HELIX_API_KEY`, or with
+`HELIX_SIGNING_KEY` for an agent that holds its own key), against
+`--api-url`, else `HELIX_API_URL`, else `https://api.helixid.dev`.
+`helix connect --timeout <seconds>` takes a whole number of seconds above 0
+(default 600); anything else is refused.
+
+More in [Connections](https://docs.helixid.dev/concepts/connections).
+
+## Document size limit
+
+Documents that come from outside (Entity Cards, credentials, status lists,
+JWTs and JWS, audit events) are refused for their size alone before they are
+validated. The limit is 1 MiB by default: a hosted card is about 3 KB and a
+status list about 1 KB. Change it for the process with
+`helix_sdk.document_limits.set_max_document_bytes(n)` (`None` restores the
+default); `helix_sdk.verifier.create_status_list_fetcher`, the status list
+readers and `validate_json_schema` also take `max_document_bytes`.
+
+When the SDK fetches a document itself (the status list fetcher, Entity Cards
+and DID documents), it measures the raw body before parsing it: a declared
+`content-length` over the limit is refused before the body is read, and a
+body is read only up to the limit where the SDK reads it itself. A fetch
+function you pass in that returns the raw body as `bytes` is measured the
+same way; one that returns parsed JSON is measured once parsed.
 
 ## Cross-language parity
 
@@ -537,9 +742,10 @@ Platform-operator workflows (DID/wallet/status-list/VC lifecycle) are covered
 by `helix-sdk-js`'s `cli` package -- the CLI has a single canonical
 implementation rather than one per SDK language.
 
-The one exception is custody: this package installs a `helix` command with
-`helix init` and `helix custody take` (`take` alone also works; or
-`python -m helix_sdk.custody`). They do and print what the
+The exceptions are custody and connections: this package installs a `helix`
+command with `helix init` and `helix custody take` (`take` alone also works;
+or `python -m helix_sdk.custody`), and `helix connect`, `helix connections
+list` and `helix connections disconnect` (see [Connect GitHub](#connect-github)). They do and print what the
 helix-sdk-js commands of the same names do, with the same options, for
 Python-only hosts. `init` and `custody take` end with what to do next: which
 file is secret and the one line that loads it. `--json` prints the result as

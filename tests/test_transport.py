@@ -16,7 +16,7 @@ import pytest
 
 from helix_sdk import kyaos
 from helix_sdk import response_proof as rp
-from helix_sdk.consent import ConsentGrants, ConsentPrompt
+from helix_sdk.consent import ConsentGrantKey, ConsentGrants, ConsentPrompt
 from helix_sdk.credential_store import sign_attestation_document
 from helix_sdk.crypto.jws import EnvSigner, sign_jws
 from helix_sdk.custody import HelixCustodialSigner
@@ -250,6 +250,16 @@ class TestHelixTransport:
         assert second["id"] == 2 and second["result"]["content"][0]["text"] == "refund_order done"
         carried = tool_calls(service)[-1]["body"]["params"]["_meta"][DELEGATION_CHAIN_META_KEY]
         assert carried[0]["id"] == "urn:zcap:grant-1"
+
+    def test_takes_app_user_id_with_user_as_its_earlier_name(self) -> None:
+        grants = ConsentGrants()
+        transport = helix_transport(f"{ORIGIN}/mcp", signer=AGENT_SIGNER, resolve_did=resolve_did, http=Service(), grants=grants, app_user_id="ada")
+        [first] = transport.send(call(1, "refund_order"))
+        assert first["result"]["structuredContent"]["authorizationRequired"] is True
+        assert grants.pending(ConsentGrantKey(SERVICE, "ada")) is not None
+        assert helix_transport(f"{ORIGIN}/mcp", signer=AGENT_SIGNER, resolve_did=resolve_did, http=Service(), app_user_id="ada", user="ada") is not None
+        with pytest.raises(kyaos.ConsentFlowError, match="app_user_id and for_user .its earlier name. differ"):
+            helix_transport(f"{ORIGIN}/mcp", signer=AGENT_SIGNER, resolve_did=resolve_did, http=Service(), app_user_id="ada", user="grace")
 
     def test_hands_the_services_own_errors_on_as_they_came_and_http_refusals_as_transport_errors(self) -> None:
         transport = helix_transport(f"{ORIGIN}/mcp", signer=AGENT_SIGNER, resolve_did=resolve_did, http=Service())

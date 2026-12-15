@@ -19,6 +19,7 @@ from calendar import monthrange
 from typing import Any, Callable, Mapping, Optional
 
 from ..credentials import DidResolver, issuer_of, verify_data_integrity
+from ..document_limits import DocumentTooLargeError, document_too_large_message, is_document_too_large, parse_json_document
 from .codes import ReasonCodes
 from .status import FetchStatusList, StatusListRead, decode_status_list_bits, parse_status_bound
 
@@ -104,7 +105,14 @@ def _window_bound(document: Mapping[str, Any], current: str, legacy: str) -> Opt
     return value
 
 
-def _read_list(document: Any, kind: str, resolve_did: DidResolver, fresh: bool) -> StatusListRead:
+def _too_large(document: Any, max_document_bytes: Optional[int]) -> None:
+    # Bounded before anything is read: an oversized list is refused for its size alone.
+    if is_document_too_large(document, max_document_bytes):
+        raise _malformed(document_too_large_message("the status list", max_document_bytes))
+
+
+def _read_list(document: Any, kind: str, resolve_did: DidResolver, fresh: bool, max_document_bytes: Optional[int] = None) -> StatusListRead:
+    _too_large(document, max_document_bytes)
     if not isinstance(document, Mapping):
         raise _malformed("the status list is not a JSON object")
     if status_list_format(document) != kind:
@@ -150,38 +158,47 @@ def _read_list(document: Any, kind: str, resolve_did: DidResolver, fresh: bool) 
     )
 
 
-def read_bitstring_status_list(document: Any, resolve_did: DidResolver, fresh: bool = True) -> StatusListRead:
-    """Reads a W3C Bitstring Status List v1.0 credential: shape, proof, then bits."""
-    return _read_list(document, "bitstring", resolve_did, fresh)
+def read_bitstring_status_list(document: Any, resolve_did: DidResolver, fresh: bool = True, max_document_bytes: Optional[int] = None) -> StatusListRead:
+    """Reads a W3C Bitstring Status List v1.0 credential: size, shape, proof, then bits. ``max_document_bytes``: the
+    most bytes the list may take as JSON; default the process-wide document size limit (1 MiB)."""
+    return _read_list(document, "bitstring", resolve_did, fresh, max_document_bytes)
 
 
-def read_status_list_2021(document: Any, resolve_did: DidResolver, fresh: bool = True) -> StatusListRead:
+def read_status_list_2021(document: Any, resolve_did: DidResolver, fresh: bool = True, max_document_bytes: Optional[int] = None) -> StatusListRead:
     """Reads a StatusList2021 credential (Core L3.11): same bit logic, its own type names and window members."""
-    return _read_list(document, "statuslist2021", resolve_did, fresh)
+    return _read_list(document, "statuslist2021", resolve_did, fresh, max_document_bytes)
 
 
-def read_status_list_credential(document: Any, resolve_did: DidResolver, fresh: bool = True) -> StatusListRead:
+def read_status_list_credential(document: Any, resolve_did: DidResolver, fresh: bool = True, max_document_bytes: Optional[int] = None) -> StatusListRead:
     """Reads a list of either format, by the types it states; a list of neither is malformed."""
+    _too_large(document, max_document_bytes)
     kind = status_list_format(document)
     if kind is None:
         raise _malformed("the document is neither a Bitstring Status List nor a StatusList2021 credential")
-    return _read_list(document, kind, resolve_did, fresh)
+    return _read_list(document, kind, resolve_did, fresh, max_document_bytes)
 
 
-#: ``fetch(url)`` returning ``(status, body)``: the host's SafeFetch (https only, public unicast, bounds).
+#: ``fetch(url)`` returning ``(status, body)``: the host's SafeFetch (https only, public unicast, bounds). A raw body
+#: (``bytes``) is measured against the size limit before it is parsed; a parsed one, once parsed.
 StatusListHttpFetch = Callable[[str], "tuple[int, Any]"]
 
 
-def create_status_list_fetcher(fetch: StatusListHttpFetch, resolve_did: DidResolver) -> FetchStatusList:
-    """A ``fetch_status_list`` seam over ``fetch``: unreachable or non-2xx is ``status_unavailable``; the rest keeps the reader's code."""
+def create_status_list_fetcher(fetch: StatusListHttpFetch, resolve_did: DidResolver, max_document_bytes: Optional[int] = None) -> FetchStatusList:
+    """A ``fetch_status_list`` seam over ``fetch``: unreachable, non-2xx or a body that is not JSON is
+    ``status_unavailable``; the rest keeps the reader's code. ``max_document_bytes``: the most bytes a list may take,
+    raw and as JSON; default the process-wide document size limit. A raw body over it is malformed, as a parsed one
+    over it is, and is never parsed."""
 
     def fetch_status_list(url: str) -> StatusListRead:
         try:
             status, body = fetch(url)
             if not 200 <= status < 300:
                 raise ValueError(f"answered {status}")
+            body = parse_json_document(body, max_document_bytes)
+        except DocumentTooLargeError:
+            raise _malformed(document_too_large_message("the status list", max_document_bytes)) from None
         except Exception as exc:  # noqa: BLE001 - whatever stopped the read fails closed
             raise StatusListError(ReasonCodes.STATUS_UNAVAILABLE, f"status list {url} could not be read: {exc}") from exc
-        return read_status_list_credential(body, resolve_did, fresh=True)
+        return read_status_list_credential(body, resolve_did, fresh=True, max_document_bytes=max_document_bytes)
 
     return fetch_status_list

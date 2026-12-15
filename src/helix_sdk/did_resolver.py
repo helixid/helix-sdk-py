@@ -27,6 +27,7 @@ from urllib.parse import unquote
 
 from .agent_key import public_key_from_did_key, to_public_key_jwk
 from .crypto.jws import base64url_decode_strict, select_assertion_method, verification_method_to_jwk
+from .document_limits import DocumentTooLargeError, document_too_large_message, parse_json_document, response_json_document
 from .errors import UnsupportedDIDMethodError, ValidationError
 
 DID_WEB_CONTEXTS = (
@@ -140,14 +141,19 @@ def _fetch_json_over_http(url: str) -> Any:
     response = requests.get(url, headers={"accept": "application/did+json, application/json"}, timeout=10)
     if not response.ok:
         raise ValidationError(f"did:web resolution failed with HTTP {response.status_code}")
-    return response.json()
+    # The raw body is measured before it is parsed: a document over the size limit is never parsed.
+    return response_json_document(response)
 
 
 def resolve_did_web(did: str, kid: Optional[str] = None, fetch_json: Optional[FetchJson] = None) -> ResolvedKey:
-    """did:web, fetched over HTTPS; ``fetch_json(url)`` replaces the network when given."""
+    """did:web, fetched over HTTPS; ``fetch_json(url)`` replaces the network when given. A document over the document
+    size limit (helix_sdk.document_limits; measured on the raw body before it is parsed) raises ValidationError."""
     if not isinstance(did, str) or not did.startswith("did:web:"):
         raise UnsupportedDIDMethodError(str(did))
-    document = (fetch_json or _fetch_json_over_http)(did_web_to_url(did))
+    try:
+        document = parse_json_document((fetch_json or _fetch_json_over_http)(did_web_to_url(did)))
+    except DocumentTooLargeError as err:
+        raise ValidationError(f"Invalid DID document for {did}: {document_too_large_message('the DID document')}") from err
     if not isinstance(document, Mapping) or document.get("id") != did or not isinstance(document.get("verificationMethod"), list):
         raise ValidationError(f"Invalid DID document for {did}")
     return key_from_document(document, did, kid)
