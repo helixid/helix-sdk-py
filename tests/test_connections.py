@@ -36,7 +36,8 @@ from helix_sdk.connections import (
     repo_scope,
     tools,
 )
-from helix_sdk.crypto.jws import EnvSigner, read_jws_header, verify_jws_by_kid
+from helix_sdk.crypto.jws import EnvSigner, Signer, read_jws_header, verify_jws_by_kid
+from helix_sdk.custody import CustodyApiError
 from helix_sdk.errors import ConnectionFlowError
 from helix_sdk.keys import generate_key_pair, public_key_to_multibase
 from helix_sdk.verifier.resolve import did_key_document
@@ -548,6 +549,45 @@ def test_tools_rethrow_what_is_not_a_helix_refusal() -> None:
 
     with pytest.raises(TypeError, match="bug"):
         tools(BrokenConnect(HELIX, SIGNER, http=FakeHelix([])), "u")[2].execute({"repository": "acme/api", "access": "read"})
+
+
+class FailingSigner(Signer):
+    """A signer whose signing call fails, as a Helix-held key does when Helix refuses or cannot be reached."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.did = SIGNER.did
+        self.kid = SIGNER.kid
+        self.error = error
+
+    def sign(self, data: bytes) -> bytes:
+        raise self.error
+
+
+def test_a_signing_failure_is_a_connection_error_and_nothing_is_sent() -> None:
+    refused = CustodyApiError(401, "ACCESS_TOKEN_INVALID", "Invalid API key")
+    helix = FakeHelix([])
+    c = create_connections_client(HELIX, FailingSigner(refused), http=helix)
+    with pytest.raises(ConnectionFlowError) as caught:
+        c.get_token(connector="github-app", app_user_id="u", scope=["repo:read:o/r"])
+    assert (caught.value.reason, caught.value.helix_code, caught.value.http_status) == (ConnectionReasons.REFUSED, "ACCESS_TOKEN_INVALID", 401)
+    assert "Helix would not sign for the agent" in caught.value.message
+
+    down = create_connections_client(HELIX, FailingSigner(ConnectionError("Connection refused")), http=helix)
+    with pytest.raises(ConnectionFlowError) as caught:
+        down.list("u")
+    assert (caught.value.reason, caught.value.http_status) == (ConnectionReasons.SIGNING_FAILED, 503)
+    assert "could not be signed: Connection refused" in caught.value.message
+    assert helix.calls == []
+
+
+def test_tools_return_a_signing_failure_to_the_model() -> None:
+    refused = CustodyApiError(401, "ACCESS_TOKEN_INVALID", "Invalid API key")
+    every = tools(create_connections_client(HELIX, FailingSigner(refused), http=FakeHelix([])), "u")
+    answers = [every[0].execute({}), every[1].execute({"connector": "github-app"}), every[2].execute({"repository": "acme/api", "access": "read"})]
+    assert [(a["ok"], a["error"]) for a in answers] == [(False, "ACCESS_TOKEN_INVALID")] * 3
+
+    broken = tools(create_connections_client(HELIX, FailingSigner(OSError("network down")), http=FakeHelix([])), "u")
+    assert broken[0].execute({}) == {"ok": False, "error": ConnectionReasons.SIGNING_FAILED, "message": "The agent's request could not be signed: network down"}
 
 
 def test_every_connection_route_signs_user_ref_equal_to_app_user_id_for_an_older_helix() -> None:

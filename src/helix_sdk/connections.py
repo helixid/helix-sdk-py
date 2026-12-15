@@ -62,6 +62,7 @@ from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequen
 from urllib.parse import quote, urlencode
 
 from .crypto.jws import Signer, sign_jws
+from .custody import CustodyApiError
 from .errors import ConnectionFlowError
 
 CONNECTION_REQUEST_TYP = "helix-connection-request+jwt"
@@ -104,6 +105,9 @@ class ConnectionReasons:
     RESOURCE_REQUIRED = "connection_resource_required"
     #: A token request named no scope: every token names its scope. Nothing was sent.
     SCOPE_REQUIRED = "scope_required"
+    #: The agent's signer could not sign the request (its key, or, for a Helix-held key, Helix's signing call
+    #: failed for a reason other than a refusal). Nothing was sent to the connections API.
+    SIGNING_FAILED = "signing_failed"
 
 
 _REPOSITORY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$")
@@ -251,7 +255,12 @@ class ConnectionsClient:
 
     def _sign(self, body: Mapping[str, Any], typ: str, audience: str) -> str:
         claims = {**body, "iss": self.signer.did, "aud": audience, "iat": int(self._clock()), "jti": f"urn:uuid:{uuid.uuid4()}"}
-        return sign_jws(claims, self.signer, header={"typ": typ})
+        try:
+            return sign_jws(claims, self.signer, header={"typ": typ})
+        except CustodyApiError as error:  # a Helix-held key: Helix refused to sign (a wrong API key, say)
+            raise ConnectionFlowError(ConnectionReasons.REFUSED, f"Helix would not sign for the agent: {error}", error.status, error.code) from error
+        except Exception as error:  # noqa: BLE001 - the signer failed: Helix unreachable, or a broken key
+            raise ConnectionFlowError(ConnectionReasons.SIGNING_FAILED, f"The agent's request could not be signed: {error}", 503) from error
 
     def _call(self, method: str, url: str, headers: Mapping[str, str], data: Optional[str] = None) -> Any:
         try:
@@ -459,7 +468,7 @@ def create_connections_client(helix_url: str, signer: Signer, **options: Any) ->
 class ConnectionTool:
     """A chat tool for the agent's model: a name, what it does, a JSON Schema for its input, and ``execute``. It maps
     directly onto an MCP tool (``inputSchema``), an Anthropic tool (``input_schema``), an OpenAI function
-    (``parameters``) or a LangChain ``StructuredTool``. ``execute`` never raises for something Helix refused: it
+    (``parameters``) or a LangChain ``StructuredTool``. ``execute`` never raises for something Helix refused, or a request the signer could not sign: it
     returns ``{"ok": False, "error", "message"}`` so the model can tell the user or ask which one."""
 
     name: str
