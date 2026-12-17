@@ -257,3 +257,51 @@ def test_names_refusals_and_the_default_github_call(monkeypatch: pytest.MonkeyPa
     assert _github_get("https://api.github.com/repos/acme/api", {"authorization": f"Bearer {TOKEN}"}) == (200, {"full_name": "acme/api"})
     assert seen["headers"]["authorization"] == f"Bearer {TOKEN}"
     assert _github_get("https://api.github.com/repos/acme/api", {}) == (502, None)
+
+
+def test_connect_with_extras_asks_for_them_in_the_same_repository_and_says_when_the_link_replaces_the_old_connection() -> None:
+    started = {
+        "outcome": "link_created",
+        "connection": connection(id="conn_2", status="pending", account=None),
+        "authorizationUrl": "https://helix/consent?t=y",
+        "expiresAt": "2026-12-17T10:10:00Z",
+        "missingScopes": ["pulls:write:acme/api", "checks:read:acme/api"],
+        "replaces": "conn_1",
+    }
+    code, out, err, helix = run(
+        ["connect", "github", "--repo", "acme/api", "--access", "write", "--with", "pulls, checks,pulls", "--app-user-id", "u_42"],
+        [Reply(201, started), Reply(200, connection(id="conn_2")), token_reply()],
+    )
+    assert (code, err) == (0, "")
+    assert out.startswith(
+        "Your current connection does not cover: open and update pull requests in acme/api; see CI results (checks and commit "
+        "statuses) in acme/api; approve the new link (it replaces the old connection)\n"
+        "Ask the user to open this link to let this agent read and write acme/api and open pull requests, see CI results there "
+        "(it expires at 2026-12-17T10:10:00Z):\n"
+        "  https://helix/consent?t=y\n"
+    )
+    assert TOKEN not in out + err
+    claims = signed(json.loads(helix.calls[0]["data"])["request"])["claims"]
+    assert claims["scopes"] == ["repo:write:acme/api", "pulls:write:acme/api", "checks:read:acme/api"]
+    # The check after connecting is still one GET with a read-only token.
+    assert form_of(helix.calls[2])["scope"] == SCOPE
+
+    code, out, _, helix = run(["connect", "github", "--repo", "acme/api", "--access", "write", "--with", "ISSUES,workflows", "--app-user-id", "u"], [already(), token_reply()])
+    assert code == 0 and out.startswith("Already connected: u already lets this agent read and write acme/api and work on issues, change workflow files there.")
+    assert signed(json.loads(helix.calls[0]["data"])["request"])["claims"]["scopes"] == ["repo:write:acme/api", "issues:write:acme/api", "workflows:write:acme/api"]
+    _, _, _, helix = run(["connect", "github", "--repo", "acme/api", "--with", "issues:read", "--app-user-id", "u"], [already(), token_reply()])
+    assert signed(json.loads(helix.calls[0]["data"])["request"])["claims"]["scopes"] == ["repo:read:acme/api", "issues:read:acme/api"]
+
+
+def test_connect_refuses_a_with_list_it_does_not_take_before_anything_is_sent() -> None:
+    refused = [
+        (["--with", "workflows"], "--with workflows needs --access write: workflow files are pushed as code"),
+        (["--access", "read", "--with", "checks,workflows"], "--with workflows needs --access write: workflow files are pushed as code"),
+        (["--with", "issues,issues:read"], "--with takes issues (read and write) or issues:read, not both"),
+        (["--with", "pulls,admin"], '--with takes pulls, issues, issues:read, checks, workflows (comma-separated), not "admin"'),
+        (["--with", " , "], '--with takes pulls, issues, issues:read, checks, workflows (comma-separated), not " , "'),
+    ]
+    for extra, message in refused:
+        code, out, err, helix = run(["connect", "github", "--repo", "acme/api", "--app-user-id", "u", *extra], [])
+        assert (code, out, err) == (1, "", message + "\n")
+        assert helix.calls == []
