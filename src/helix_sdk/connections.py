@@ -36,8 +36,9 @@ everything asked: no link, nothing for the user to do).
 that path. Nothing here is connector-specific: every
 connector Helix runs works the same way. GitHub is the ``github-app``
 connector (Helix's GitHub App): per-repository scopes from
-:func:`repo_scope`, and every token GitHub narrows to the asked repositories
-and access.
+:func:`github_scope` (code, pull requests, issues, CI results, workflow
+files) or :func:`repo_scope` (code), and every token GitHub narrows to the
+asked repositories and permissions.
 
 Every call is a request the agent signs with its DID key (a compact EdDSA JWS
 with a typ per kind, the route's URL as audience and a single-use jti). The
@@ -112,16 +113,82 @@ class ConnectionReasons:
 
 _REPOSITORY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$")
 
+#: What a ``github-app`` scope asks for in one repository: ``repo`` (code: contents), ``pulls`` (pull requests),
+#: ``issues``, ``checks`` (CI results: checks and commit statuses) or ``workflows`` (GitHub Actions workflow files).
+GitHubScopeKind = Literal["repo", "pulls", "issues", "checks", "workflows"]
+#: How much of it: ``read``, or ``write`` (which also covers read).
+GitHubScopeLevel = Literal["read", "write"]
+
+#: The levels each kind takes: ``checks`` is read only, ``workflows`` write only.
+GITHUB_SCOPE_LEVELS: Mapping[str, Sequence[str]] = MappingProxyType({
+    "repo": ("read", "write"),
+    "pulls": ("read", "write"),
+    "issues": ("read", "write"),
+    "checks": ("read",),
+    "workflows": ("write",),
+})
+
+
+def _invalid_scope(message: str) -> ConnectionFlowError:
+    return ConnectionFlowError(ConnectionReasons.REFUSED, message, 400, "invalid_scope")
+
+
+def github_scope(kind: GitHubScopeKind, level: GitHubScopeLevel, repository: str) -> str:
+    """A ``github-app`` scope, ``<kind>:<level>:<owner>/<repo>``, for one repository:
+
+    - ``repo``: ``read`` (clone, fetch) or ``write`` (also push);
+    - ``pulls``: ``read``, or ``write`` (open and update pull requests);
+    - ``issues``: ``read``, or ``write`` (open, edit and comment on issues);
+    - ``checks``: ``read`` only (CI results: checks and commit statuses);
+    - ``workflows``: ``write`` only (change GitHub Actions workflow files; push them with ``repo`` write).
+
+    Helix mints each token from its GitHub App narrowed to exactly the repositories and permissions asked, so GitHub
+    itself refuses anything else. Write also covers read of the same kind; one kind never covers another. Any other
+    kind or level is refused before anything is sent (ConnectionFlowError, ``helix_code`` ``invalid_scope``)."""
+    levels = GITHUB_SCOPE_LEVELS.get(kind) if isinstance(kind, str) else None
+    if levels is None:
+        raise _invalid_scope(f"Not a GitHub permission: {kind} (repo, pulls, issues, checks or workflows)")
+    if level not in levels:
+        allowed = " or ".join(levels) if len(levels) > 1 else f"{levels[0]} only"
+        raise _invalid_scope(f"{kind} is {allowed}, not {level}")
+    if not isinstance(repository, str) or not _REPOSITORY.match(repository):
+        raise _invalid_scope(f"Not an owner/repo name: {repository}")
+    return f"{kind}:{level}:{repository}"
+
 
 def repo_scope(access: Literal["read", "write"], repository: str) -> str:
-    """A ``github-app`` scope: one repository, ``read`` (clone, fetch) or ``write`` (also push). Helix mints each
-    token from its GitHub App narrowed to exactly the repositories and access asked, so GitHub itself refuses
-    anything else. Read and write also covers read."""
+    """A ``github-app`` code scope: one repository, ``read`` (clone, fetch) or ``write`` (also push). The same as
+    ``github_scope("repo", access, repository)``. Read and write also covers read."""
     if access not in ("read", "write"):
-        raise ConnectionFlowError(ConnectionReasons.REFUSED, f"Access is read or write, not {access}", 400, "invalid_scope")
-    if not isinstance(repository, str) or not _REPOSITORY.match(repository):
-        raise ConnectionFlowError(ConnectionReasons.REFUSED, f"Not an owner/repo name: {repository}", 400, "invalid_scope")
-    return f"repo:{access}:{repository}"
+        raise _invalid_scope(f"Access is read or write, not {access}")
+    return github_scope("repo", access, repository)
+
+
+# How the consent page names each scope, so the model and the CLI say the same.
+_SCOPE_WORDS: Mapping[str, str] = MappingProxyType({
+    "repo:read": "Read code in {repository} (clone and fetch, no push)",
+    "repo:write": "Read and push code in {repository}",
+    "pulls:read": "Read pull requests in {repository}",
+    "pulls:write": "Open and update pull requests in {repository}",
+    "issues:read": "Read issues in {repository}",
+    "issues:write": "Open, edit and comment on issues in {repository}",
+    "checks:read": "See CI results (checks and commit statuses) in {repository}",
+    "workflows:write": "Change GitHub Actions workflow files in {repository}",
+})
+
+
+def _scope_words(scope: str) -> str:
+    """A scope in plain words, as the consent page shows it; a scope it does not know, as it is."""
+    kind, _, rest = scope.partition(":")
+    level, _, repository = rest.partition(":")
+    words = _SCOPE_WORDS.get(f"{kind}:{level}")
+    return words.format(repository=repository) if words and repository else scope
+
+
+def _scopes_in_words(scopes: Sequence[str]) -> str:
+    """Scopes in plain words for the middle of a sentence: ``open and update pull requests in acme/api; …``."""
+    words = [_scope_words(scope) for scope in scopes]
+    return "; ".join(word[:1].lower() + word[1:] if word != scope else word for word, scope in zip(words, scopes))
 
 
 @dataclass(frozen=True)
@@ -153,7 +220,8 @@ def git_env(token: Union[UpstreamToken, str]) -> Dict[str, str]:
 
         subprocess.run(["git", "clone", url], env={**os.environ, **git_env(token)}, check=True)
 
-    One ``get_token`` per action: the token is short-lived, so don't keep it.
+    One ``get_token`` per action: the token is short-lived, so don't keep it. The token does only what its scopes
+    allow: ``gh pr create`` needs ``pulls:write`` for the repository, plus ``repo:write`` to push the branch first.
 
     It sets ``GIT_CONFIG_COUNT``, ``GIT_CONFIG_KEY_0`` and ``GIT_CONFIG_VALUE_0``, so merged over an environment that
     already passes git config through those variables, it replaces them."""
@@ -291,12 +359,18 @@ class ConnectionsClient:
         user_ref: Optional[str] = None,
     ) -> Dict[str, Any]:
         """``POST /v1/connections``: asks to link the user's account at ``connector`` (``github-app`` for GitHub)
-        for ``scopes``. Returns ``{outcome, connection, authorizationUrl?, expiresAt?}``:
+        for ``scopes``. Returns ``{outcome, connection, authorizationUrl?, expiresAt?, missing_scopes?, replaces?}``:
 
         - ``link_created``: show ``authorizationUrl`` to the user (Helix's consent page, then the upstream's own
           sign-in). An unused link expires after 10 minutes; any upstream token it picked up is revoked.
         - ``link_reused``: the same request is still waiting; the same link again.
         - ``already_connected``: an active connection already covers everything asked. No link.
+
+        When the user already has an active connection here (same connector, user and label) that does not cover
+        everything asked, the link answer also has ``replaces`` (that connection's id) and ``missing_scopes`` (the
+        asked scopes it does not cover); Helix sends them as ``replaces`` and ``missingScopes``, both kept. The link
+        asks the user for the old scopes and the new ones together; when they approve, the new connection replaces the
+        old one, which Helix revokes. Declined or expired, the old one stays as it was.
 
         ``label`` tells apart several accounts of one user at one connector (default ``default``). ``return_url``
         is where Helix sends the user after they approve or decline, with ``?connection=<id>&status=active|denied``;
@@ -314,6 +388,16 @@ class ConnectionsClient:
         # A Helix from before connect outcomes answers a new link with no outcome.
         if result.get("outcome") is None:
             result["outcome"] = ConnectOutcomes.LINK_CREATED
+        # The existing connection does not cover everything asked: the link replaces it when approved.
+        if result["outcome"] in (ConnectOutcomes.LINK_CREATED, ConnectOutcomes.LINK_REUSED):
+            missing = result.get("missingScopes")
+            if isinstance(missing, list):
+                result["missing_scopes"] = [scope for scope in missing if isinstance(scope, str)]
+            replaces = result.get("replaces")
+            if isinstance(replaces, str) and replaces:
+                result["replaces"] = replaces
+            else:
+                result.pop("replaces", None)
         return result
 
     def status(self, connection_id: str) -> Dict[str, Any]:
@@ -379,7 +463,7 @@ class ConnectionsClient:
         out by ``connection``, none is sent and Helix uses the connection's connector's own.
 
         ``scope`` is the scopes the token is for, some or all of the connection's, e.g.
-        ``[repo_scope("read", "acme/api")]``. Required: a token always names its scope, and Helix refuses a request
+        ``[repo_scope("read", "acme/api")]`` or ``[github_scope("pulls", "write", "acme/api")]``. Required: a token always names its scope, and Helix refuses a request
         without one. Left out or empty, ConnectionFlowError ``scope_required`` is raised and nothing is sent. ``grant`` is the grant VC id the agent acts
         under (``connection["grant"]["id"]``); Helix refuses the exchange if it is not the connection's."""
         if (connection is None) == (connector is None):
@@ -535,36 +619,87 @@ def disconnect_only_connection(
     return {"ok": True, "disconnected": [_tool_connection(connection) for connection in revoked if isinstance(connection, Mapping)], "upstreamRevoked": result.get("upstreamRevoked")}
 
 
-def _request_connection(client: ConnectionsClient, app_user_id: str, *, repository: Any = None, access: Any = None) -> Dict[str, Any]:
+#: ``request_connection``'s ``extras``: what the model can ask for beside the code, and the scope kind and level each is.
+_TOOL_EXTRAS: Mapping[str, "tuple[GitHubScopeKind, GitHubScopeLevel]"] = MappingProxyType({
+    "pulls": ("pulls", "write"),
+    "issues:read": ("issues", "read"),
+    "issues:write": ("issues", "write"),
+    "checks": ("checks", "read"),
+    "workflows": ("workflows", "write"),
+})
+_EXTRAS_LIST = ", ".join(f'"{name}"' for name in _TOOL_EXTRAS)
+
+
+def _tool_extras(extras: Any, access: str) -> Union["List[tuple[GitHubScopeKind, GitHubScopeLevel]]", Dict[str, Any]]:
+    """``request_connection``'s ``extras`` as (kind, level) pairs, de-duplicated in the order asked; or the refusal
+    for the model."""
+    if extras is None:
+        return []
+    names = [entry.strip() if isinstance(entry, str) else entry for entry in extras] if isinstance(extras, list) else [extras]
+    unknown = [name for name in names if not isinstance(name, str) or name not in _TOOL_EXTRAS]
+    if not isinstance(extras, list) or unknown:
+        shown = json.dumps(extras if not isinstance(extras, list) else unknown[0], default=str)
+        return {"ok": False, "error": "invalid_request", "message": f"extras is a list of {_EXTRAS_LIST}, not {shown}"}
+    if "issues:read" in names and "issues:write" in names:
+        return {"ok": False, "error": "invalid_request", "message": 'Ask for "issues:read" or "issues:write", not both'}
+    if "workflows" in names and access != "write":
+        return {"ok": False, "error": "invalid_request", "message": '"workflows" needs access "write": workflow files are pushed as code'}
+    pairs: "List[tuple[GitHubScopeKind, GitHubScopeLevel]]" = []
+    for name in names:
+        if _TOOL_EXTRAS[name] not in pairs:
+            pairs.append(_TOOL_EXTRAS[name])
+    return pairs
+
+
+def _request_connection(
+    client: ConnectionsClient, app_user_id: str, *, repository: Any = None, access: Any = None, extras: Any = None
+) -> Dict[str, Any]:
     """Connects the user's GitHub (``github-app``) for one ``repository`` (``owner/repo``), ``access`` ``read`` or
-    ``write``, and says what the user has to do. Returns ``{ok: True, status: "link", authorizationUrl, expiresAt,
-    connectionId}`` (a new link, or the one still waiting for the same request), or ``{ok: True, status:
-    "already_connected", connectionId}``. Never a token. Refused before anything is sent: ``{ok: False, error:
-    "invalid_request"}`` for another access, ``invalid_scope`` for a repository that is not ``owner/repo``."""
+    ``write``, plus ``extras`` (``pulls``, ``issues:read``, ``issues:write``, ``checks``, ``workflows``: the scopes
+    ``pulls:write``, ``issues:read``, ``issues:write``, ``checks:read``, ``workflows:write`` in that repository), and
+    says what the user has to do. Returns ``{ok: True, status: "link", authorizationUrl, expiresAt, connectionId}``
+    (a new link, or the one still waiting for the same request), or ``{ok: True, status: "already_connected",
+    connectionId}``. When the link replaces a connection that does not cover everything asked, the answer adds
+    ``missingScopes`` and a ``message`` saying so. Never a token. Refused before anything is sent: ``{ok: False, error:
+    "invalid_request"}`` for another access or extra (both issues levels, or ``workflows`` without write),
+    ``invalid_scope`` for a repository that is not ``owner/repo``."""
     if access not in ("read", "write"):
         return {"ok": False, "error": "invalid_request", "message": 'access is "read" or "write"'}
-    scope = repo_scope(access, repository if isinstance(repository, str) else "")
-    started = client.connect("github-app", [scope], app_user_id=app_user_id)
+    pairs = _tool_extras(extras, access)
+    if isinstance(pairs, dict):
+        return pairs
+    name = repository if isinstance(repository, str) else ""
+    scopes = [repo_scope(access, name)] + [github_scope(kind, level, name) for kind, level in pairs]
+    started = client.connect("github-app", scopes, app_user_id=app_user_id)
     found = started.get("connection")
     connection: Mapping[str, Any] = found if isinstance(found, Mapping) else {}
     if started.get("outcome") == ConnectOutcomes.ALREADY_CONNECTED:
         return {"ok": True, "status": "already_connected", "connectionId": connection.get("id")}
-    return {
+    answer: Dict[str, Any] = {
         "ok": True,
         "status": "link",
         "authorizationUrl": started.get("authorizationUrl"),
         "expiresAt": started.get("expiresAt"),
         "connectionId": connection.get("id"),
     }
+    if started.get("replaces"):
+        missing = started.get("missing_scopes") or []
+        answer["missingScopes"] = missing
+        answer["message"] = (
+            f"The current connection does not cover: {_scopes_in_words(missing)}. "
+            "Show the user this link to approve; the old connection is replaced when they do."
+        )
+    return answer
 
 
 def tools(client: ConnectionsClient, app_user_id: Optional[str] = None, *, user_ref: Optional[str] = None) -> List[ConnectionTool]:
     """Three chat tools over ``client`` for one user (``app_user_id``, the same id the agent connected them under), in
     this order: ``list_connections`` (what the user has linked through this agent), ``disconnect_connection`` (unlink
     one; Helix revokes the grant and the upstream token) and ``request_connection`` (connect the user's GitHub for one
-    repository: a link to show them, or already connected). Pass them to the agent's model. No tool ever returns a
-    token: when the agent acts, it gets one with :meth:`ConnectionsClient.get_token`, naming the scope
-    (``repo_scope(access, repository)``, the same the tool asked for)."""
+    repository, with optional extras: a link to show them, or already connected). Pass them to the agent's model. No
+    tool ever returns a token: when the agent acts, it gets one with :meth:`ConnectionsClient.get_token`, naming the
+    scopes it needs for that action (``repo_scope(access, repository)``, or ``github_scope(kind, level, repository)``
+    for an extra, e.g. ``github_scope("pulls", "write", "acme/api")`` to open a pull request)."""
     person = app_user_of(app_user_id, user_ref)
 
     def list_connections(arguments: Mapping[str, Any]) -> Dict[str, Any]:
@@ -582,7 +717,9 @@ def tools(client: ConnectionsClient, app_user_id: Optional[str] = None, *, user_
 
     def request_connection_tool(arguments: Mapping[str, Any]) -> Dict[str, Any]:
         try:
-            return _request_connection(client, person, repository=_optional_text(arguments, "repository"), access=_optional_text(arguments, "access"))
+            return _request_connection(
+                client, person, repository=_optional_text(arguments, "repository"), access=_optional_text(arguments, "access"), extras=arguments.get("extras")
+            )
         except ConnectionFlowError as error:
             return _refused(error)
 
@@ -626,9 +763,15 @@ def tools(client: ConnectionsClient, app_user_id: Optional[str] = None, *, user_
             description=(
                 "Connect the user's GitHub to this agent through Helix for one repository: read (clone, fetch) or write "
                 "(also push). Ask for write only when you need to push. "
+                'Add extras only for what you need: "pulls" to open or update a pull request (with write to push its '
+                'branch), "issues:read" to read issues or "issues:write" to open, edit or comment on them, "checks" to '
+                'see CI results (checks and commit statuses), "workflows" to change .github/workflows files (needs '
+                "write). "
                 'When the answer has status "link", show authorizationUrl to the user, ask them to open it, approve on '
                 "Helix and sign in at GitHub, and wait for them to say they are done before you use the repository; "
                 "the link stops working at expiresAt. "
+                'When the answer also has missingScopes, the user\'s current connection does not cover them: show the link '
+                "the same way; approving it replaces the old connection. "
                 'When the answer has status "already_connected", the user already connected it: carry on, there is '
                 "nothing for them to do."
             ),
@@ -637,6 +780,15 @@ def tools(client: ConnectionsClient, app_user_id: Optional[str] = None, *, user_
                 "properties": {
                     "repository": {"type": "string", "description": 'The GitHub repository, as owner/repo (e.g. "acme/api").'},
                     "access": {"type": "string", "enum": ["read", "write"], "description": '"read" to clone and fetch, "write" to also push.'},
+                    "extras": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": list(_TOOL_EXTRAS)},
+                        "description": (
+                            'More permissions in the same repository: "pulls" (open and update pull requests), "issues:read" or '
+                            '"issues:write" (read, or open, edit and comment on issues), "checks" (see CI results), "workflows" '
+                            '(change GitHub Actions workflow files; needs access "write"). Leave out for code only.'
+                        ),
+                    },
                 },
                 "required": ["repository", "access"],
                 "additionalProperties": False,
@@ -650,5 +802,6 @@ __all__ = [
     "ACCESS_TOKEN_TYPE", "CONNECTION_READ_TYP", "CONNECTION_REQUEST_TYP", "CONNECTION_REVOCATION_TYP", "CONNECTOR_RESOURCES",
     "SIGNED_REQUEST_HEADER", "SIGNED_REQUEST_TOKEN_TYPE", "TOKEN_EXCHANGE_GRANT_TYPE", "TOKEN_EXCHANGE_TYP",
     "ConnectOutcome", "ConnectOutcomes", "ConnectionFlowError", "GIT_EXTRAHEADER_KEY", "ConnectionReasons", "ConnectionStatus", "ConnectionTool", "ConnectionsClient",
-    "UpstreamToken", "app_user_of", "create_connections_client", "disconnect_only_connection", "git_env", "repo_scope", "tools",
+    "GITHUB_SCOPE_LEVELS", "GitHubScopeKind", "GitHubScopeLevel",
+    "UpstreamToken", "app_user_of", "create_connections_client", "disconnect_only_connection", "git_env", "github_scope", "repo_scope", "tools",
 ]

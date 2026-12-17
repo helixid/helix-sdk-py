@@ -32,7 +32,9 @@ from helix_sdk.connections import (
     app_user_of,
     create_connections_client,
     disconnect_only_connection,
+    GITHUB_SCOPE_LEVELS,
     git_env,
+    github_scope,
     repo_scope,
     tools,
 )
@@ -632,6 +634,15 @@ def test_request_connection_gives_the_link_to_show_or_already_connected_and_neve
         "properties": {
             "repository": {"type": "string", "description": 'The GitHub repository, as owner/repo (e.g. "acme/api").'},
             "access": {"type": "string", "enum": ["read", "write"], "description": '"read" to clone and fetch, "write" to also push.'},
+            "extras": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["pulls", "issues:read", "issues:write", "checks", "workflows"]},
+                "description": (
+                    'More permissions in the same repository: "pulls" (open and update pull requests), "issues:read" or '
+                    '"issues:write" (read, or open, edit and comment on issues), "checks" (see CI results), "workflows" '
+                    '(change GitHub Actions workflow files; needs access "write"). Leave out for code only.'
+                ),
+            },
         },
         "required": ["repository", "access"],
         "additionalProperties": False,
@@ -639,8 +650,13 @@ def test_request_connection_gives_the_link_to_show_or_already_connected_and_neve
     assert request.description == (
         "Connect the user's GitHub to this agent through Helix for one repository: read (clone, fetch) or write (also push). "
         "Ask for write only when you need to push. "
+        'Add extras only for what you need: "pulls" to open or update a pull request (with write to push its branch), '
+        '"issues:read" to read issues or "issues:write" to open, edit or comment on them, "checks" to see CI results (checks '
+        'and commit statuses), "workflows" to change .github/workflows files (needs write). '
         'When the answer has status "link", show authorizationUrl to the user, ask them to open it, approve on Helix and sign in '
         "at GitHub, and wait for them to say they are done before you use the repository; the link stops working at expiresAt. "
+        "When the answer also has missingScopes, the user's current connection does not cover them: show the link the same way; "
+        "approving it replaces the old connection. "
         'When the answer has status "already_connected", the user already connected it: carry on, there is nothing for them to do.'
     )
 
@@ -707,3 +723,169 @@ def test_get_token_needs_a_scope_and_without_one_raises_scope_required_and_sends
     c.get_token(connection="conn_1", scope=("repo:read:o/r",))
     assert form_of(helix.calls[0])["scope"] == "repo:read:o/r"
 
+
+
+def test_github_scope_builds_every_kind_at_the_levels_it_takes_and_refuses_the_rest_before_anything_is_sent() -> None:
+    assert github_scope("repo", "read", "acme/api") == "repo:read:acme/api" == repo_scope("read", "acme/api")
+    assert github_scope("repo", "write", "acme/api") == "repo:write:acme/api"
+    assert github_scope("pulls", "write", "acme/api") == "pulls:write:acme/api"
+    assert github_scope("pulls", "read", "acme/api") == "pulls:read:acme/api"
+    assert github_scope("issues", "read", "Acme/api.js") == "issues:read:Acme/api.js"
+    assert github_scope("issues", "write", "acme/api") == "issues:write:acme/api"
+    assert github_scope("checks", "read", "acme/api") == "checks:read:acme/api"
+    assert github_scope("workflows", "write", "acme/api") == "workflows:write:acme/api"
+    assert {kind: tuple(levels) for kind, levels in GITHUB_SCOPE_LEVELS.items()} == {
+        "repo": ("read", "write"),
+        "pulls": ("read", "write"),
+        "issues": ("read", "write"),
+        "checks": ("read",),
+        "workflows": ("write",),
+    }
+    refused = [
+        (("admin", "write", "acme/api"), "Not a GitHub permission: admin (repo, pulls, issues, checks or workflows)"),
+        ((None, "read", "acme/api"), "Not a GitHub permission: None (repo, pulls, issues, checks or workflows)"),
+        (("checks", "write", "acme/api"), "checks is read only, not write"),
+        (("workflows", "read", "acme/api"), "workflows is write only, not read"),
+        (("pulls", "admin", "acme/api"), "pulls is read or write, not admin"),
+        (("issues", "write", "not-a-repo"), "Not an owner/repo name: not-a-repo"),
+        (("pulls", "write", 7), "Not an owner/repo name: 7"),
+    ]
+    for arguments, message in refused:
+        with pytest.raises(ConnectionFlowError) as error:
+            github_scope(*arguments)  # type: ignore[arg-type]
+        assert (error.value.reason, error.value.helix_code, error.value.http_status, error.value.message) == ("connection_refused", "invalid_scope", 400, message)
+    assert kyaos.connections.github_scope is github_scope
+
+
+def test_get_token_sends_scopes_of_any_kind_as_asked() -> None:
+    helix, c = client([Reply(200, {"access_token": "ghs_x", "scope": "repo:write:acme/api pulls:write:acme/api", "expires_in": 3600})])
+    token = c.get_token(connection="conn_1", scope=[repo_scope("write", "acme/api"), github_scope("pulls", "write", "acme/api")])
+    assert form_of(helix.calls[0])["scope"] == "repo:write:acme/api pulls:write:acme/api"
+    assert token.scopes == ["repo:write:acme/api", "pulls:write:acme/api"]
+
+
+def test_an_app_installation_missing_a_permission_is_a_refusal_with_the_installation_settings_as_its_fix_link() -> None:
+    fix = "https://github.com/organizations/acme/settings/installations/42"
+    message = "The HelixID GitHub App on acme has not been given pull requests yet: the account owner accepts the new permission on GitHub"
+    _, c = client([
+        Reply(403, {"error": "upstream_permission_missing", "error_description": message, "error_uri": fix}),
+        Reply(403, {"error": "upstream_permission_missing", "error_description": message, "error_uri": fix}),
+    ])
+    with pytest.raises(ConnectionFlowError) as refused:
+        c.get_token(connection="conn_1", scope=["pulls:write:acme/api"])
+    assert (refused.value.reason, refused.value.helix_code, refused.value.http_status, refused.value.message, refused.value.fix_url) == (
+        "connection_refused",
+        "upstream_permission_missing",
+        403,
+        message,
+        fix,
+    )
+    assert refused.value.details == {"reason": "connection_refused", "helixCode": "upstream_permission_missing", "fixUrl": fix}
+
+    # Through the tools it reaches the model with its fix link, as every refusal does.
+    from helix_sdk.connections import _refused
+
+    with pytest.raises(ConnectionFlowError) as again:
+        c.get_token(connector="github-app", app_user_id="u_42", scope=["pulls:write:acme/api"])
+    assert _refused(again.value) == {"ok": False, "error": "upstream_permission_missing", "message": message, "fixUrl": fix}
+
+
+def test_connect_names_the_connection_a_link_replaces_and_the_scopes_it_does_not_cover() -> None:
+    link = f"{HELIX}/v1/connections/conn_2/consent?t=page-token"
+    asked = ["repo:write:acme/api", "pulls:write:acme/api"]
+    replacing = {
+        "outcome": "link_created",
+        "connection": connection(id="conn_2", status="pending", account=None),
+        "authorizationUrl": link,
+        "expiresAt": "2026-12-17T10:10:00.000Z",
+        "missingScopes": ["pulls:write:acme/api"],
+        "replaces": "conn_1",
+    }
+    helix, c = client([
+        Reply(201, replacing),
+        Reply(200, {**replacing, "outcome": "link_reused"}),
+        Reply(201, {"outcome": "link_created", "connection": connection(status="pending"), "authorizationUrl": link, "expiresAt": "e"}),
+        Reply(200, {"outcome": "already_connected", "connection": connection(), "missingScopes": ["x"], "replaces": "conn_0"}),
+        Reply(201, {"outcome": "link_created", "connection": connection(status="pending"), "missingScopes": ["pulls:write:acme/api", 7], "replaces": None}),
+    ])
+    first = c.connect("github-app", asked, "u_42")
+    assert (first["outcome"], first["missing_scopes"], first["replaces"], first["missingScopes"]) == ("link_created", ["pulls:write:acme/api"], "conn_1", ["pulls:write:acme/api"])
+    assert signed(json.loads(helix.calls[0]["data"])["request"])["claims"]["scopes"] == asked
+    reused = c.connect("github-app", asked, "u_42")
+    assert (reused["outcome"], reused["missing_scopes"], reused["replaces"]) == ("link_reused", ["pulls:write:acme/api"], "conn_1")
+    # A plain link, an older Helix's included, has neither.
+    plain = c.connect("github-app", asked, "u_42")
+    assert "missing_scopes" not in plain and "replaces" not in plain
+    # Only a link replaces; already connected never does.
+    assert "missing_scopes" not in c.connect("github-app", asked, "u_42")
+    odd = c.connect("github-app", asked, "u_42")
+    assert odd["missing_scopes"] == ["pulls:write:acme/api"] and "replaces" not in odd
+
+
+def test_request_connection_asks_for_extras_in_the_same_repository_and_says_when_the_link_replaces_a_connection() -> None:
+    link = f"{HELIX}/v1/connections/conn_2/consent?t=page-token"
+    plain = {"outcome": "link_created", "connection": connection(id="conn_2", status="pending"), "authorizationUrl": link, "expiresAt": "soon"}
+    replacing = {**plain, "missingScopes": ["pulls:write:acme/api", "checks:read:acme/api"], "replaces": "conn_1"}
+    helix, c = client([Reply(201, replacing), Reply(201, plain), Reply(201, plain), Reply(201, plain)])
+    request = tools(c, "user-42")[2]
+
+    assert request.execute({"repository": "acme/api", "access": "write", "extras": ["pulls", "checks"]}) == {
+        "ok": True,
+        "status": "link",
+        "authorizationUrl": link,
+        "expiresAt": "soon",
+        "connectionId": "conn_2",
+        "missingScopes": ["pulls:write:acme/api", "checks:read:acme/api"],
+        "message": (
+            "The current connection does not cover: open and update pull requests in acme/api; see CI results (checks and "
+            "commit statuses) in acme/api. Show the user this link to approve; the old connection is replaced when they do."
+        ),
+    }
+    assert signed(json.loads(helix.calls[0]["data"])["request"])["claims"]["scopes"] == ["repo:write:acme/api", "pulls:write:acme/api", "checks:read:acme/api"]
+
+    # Every extra maps to its scope, repeats once, in the order asked; with no replacement, no message.
+    answer = request(repository="acme/api", access="write", extras=["workflows", " issues:write ", "workflows", "pulls"])
+    assert "message" not in answer and "missingScopes" not in answer
+    assert signed(json.loads(helix.calls[1]["data"])["request"])["claims"]["scopes"] == [
+        "repo:write:acme/api",
+        "workflows:write:acme/api",
+        "issues:write:acme/api",
+        "pulls:write:acme/api",
+    ]
+    request.execute({"repository": "acme/api", "access": "read", "extras": ["issues:read"]})
+    assert signed(json.loads(helix.calls[2]["data"])["request"])["claims"]["scopes"] == ["repo:read:acme/api", "issues:read:acme/api"]
+    request.execute({"repository": "acme/api", "access": "read", "extras": []})
+    assert signed(json.loads(helix.calls[3]["data"])["request"])["claims"]["scopes"] == ["repo:read:acme/api"]
+    assert len(helix.calls) == 4
+
+    # Refused before anything is sent.
+    listed = '"pulls", "issues:read", "issues:write", "checks", "workflows"'
+    refusals = [
+        ({"extras": ["admin"]}, f'extras is a list of {listed}, not "admin"'),
+        ({"extras": ["pulls", 7]}, f"extras is a list of {listed}, not 7"),
+        ({"extras": [None]}, f"extras is a list of {listed}, not null"),
+        ({"extras": "pulls"}, f'extras is a list of {listed}, not "pulls"'),
+        ({"extras": ["issues:read", "issues:write"]}, 'Ask for "issues:read" or "issues:write", not both'),
+        ({"extras": ["workflows"], "access": "read"}, '"workflows" needs access "write": workflow files are pushed as code'),
+    ]
+    for extra, message in refusals:
+        arguments = {"repository": "acme/api", "access": "write", **extra}
+        assert request.execute(arguments) == {"ok": False, "error": "invalid_request", "message": message}
+    assert request.execute({"repository": "nope", "access": "write", "extras": ["pulls"]}) == {"ok": False, "error": "invalid_scope", "message": "Not an owner/repo name: nope"}
+    assert len(helix.calls) == 4
+
+
+def test_scopes_in_words_reads_as_the_consent_page_and_leaves_one_it_does_not_know_as_it_is() -> None:
+    from helix_sdk.connections import _scope_words, _scopes_in_words
+
+    assert [_scope_words(f"{pair}:o/r") for pair in ("repo:read", "repo:write", "pulls:read", "pulls:write", "issues:read", "issues:write", "checks:read", "workflows:write")] == [
+        "Read code in o/r (clone and fetch, no push)",
+        "Read and push code in o/r",
+        "Read pull requests in o/r",
+        "Open and update pull requests in o/r",
+        "Read issues in o/r",
+        "Open, edit and comment on issues in o/r",
+        "See CI results (checks and commit statuses) in o/r",
+        "Change GitHub Actions workflow files in o/r",
+    ]
+    assert _scopes_in_words(["issues:read:o/r", "admin:org", "pulls:write"]) == "read issues in o/r; admin:org; pulls:write"
