@@ -68,6 +68,44 @@ need to say so yourself, and decides first.
 (a path appends them there). Unlike the JS sample, `KYAOS_REDIS_URL` backs only the status cache here: the Python
 middleware has no shared replay store yet (story L2-A).
 
+## Three ways in: HelixID OAuth, your own keys, and tools for verified agents only
+
+The same variables as the JS sample ([`access_env.py`](access_env.py)). MCP clients with no SDK can connect as verified
+agents through HelixID's OAuth authorization server. Register this server at your Helix API as an OAuth resource
+(`POST /v1/oauth/resources`: the resource `MCP_RESOURCE`, this service's DID, its scopes, and
+`http://localhost:3700/oauth/login` as the `loginUrl`), then, from `examples/`:
+
+```bash
+SERVICE_DID=did:web:orders.example SERVICE_SIGNING_KEY=<hex> \
+HELIX_OAUTH_URL=http://localhost:3000 HELIX_OAUTH_LOGIN_USERS=ada:ada-password \
+LEGACY_API_KEYS='{"demo-legacy-key-0123456789":{"principal":"acme","scopes":["orders:read","orders:admin"]}}' \
+CREDENTIALS_REQUIRED_TOOLS=refund_order \
+python -m mcp_order_management
+```
+
+- `HELIX_OAUTH_URL`: Helix tokens are accepted for `MCP_RESOURCE`, and the RFC 9728 metadata names HelixID as the
+  authorization server. An MCP client that gets a 401 follows it: metadata → HelixID → client registration → the
+  browser to `/oauth/login` here (`HELIX_OAUTH_LOGIN_USERS` are its demo accounts; `HELIX_OAUTH_SERVICE_NAME` brands
+  the page) → HelixID's consent page → a token. There is no default: set it to your local server for development.
+- `LEGACY_API_KEYS`: this service's own keys (a JSON object, key of 16+ characters → `{principal, scopes?, label?}`),
+  sent in `x-api-key` (or `LEGACY_API_KEY_HEADER`; `authorization` takes `Authorization` values). They keep working
+  while clients move over; only their sha256 digests are kept.
+- `CREDENTIALS_REQUIRED_TOOLS=refund_order` (comma-separated, or `*`): the legacy key can still look an order up, but
+  a refund needs a verified agent (KYA-OS or HelixID OAuth). `UPGRADE_MESSAGE` and `UPGRADE_URL` say what the others
+  are told:
+
+```bash
+curl -s -X POST localhost:3700/mcp -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -H 'x-api-key: demo-legacy-key-0123456789' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"refund_order","arguments":{"orderId":"ORD-1001","reason":"damaged"}}}'
+# 401, WWW-Authenticate: Bearer error="insufficient_user_authentication", ...
+# {"error":"insufficient_user_authentication","error_description":"...","upgrade":{"message":"...","authorization_servers":["http://localhost:3000"]}}
+```
+
+Every decision is audited with how the caller got in (`auth:legacy`, `auth:helix-oauth`, ...), which HelixID's account
+audit view counts as key-based and verified calls. The startup lines `HelixID OAuth`, `Legacy keys` and `Credentials
+required` say what is on.
+
 ## How it is wired ([`app.py`](app.py))
 
 The gate is `helix_mcp_middleware`'s one-line `HelixMcpGate`, an ASGI middleware in front of the MCP SDK's (2.x)

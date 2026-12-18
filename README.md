@@ -565,8 +565,11 @@ signals.start()  # or mount signals.asgi_webhook() at the URL registered with He
   evidence vault) are `helix_sdk.audit`.
   `oauth=` takes one trusted issuer or a list: `OAuthIssuerOptions(issuer,
   audience)` is enough (keys come from the issuer's metadata), or use the
-  presets `entra()`, `auth0()`, `okta()`, `keycloak()`; opaque tokens are
-  checked by RFC 7662 introspection at the one issuer you run.
+  presets `entra()`, `auth0()`, `okta()`, `keycloak()`, and `helix_oauth()`
+  for HelixID's own authorization server; opaque tokens are checked by RFC
+  7662 introspection at the one issuer you run. `legacy=` accepts your own
+  API keys beside them and `credentials_required=` keeps chosen tools for
+  verified agents (see [Three ways in](#three-ways-in-one-principal-helixid-oauth-your-own-keys-credentials-required-helix_mcp_middleware)).
   `to_http_error_response()` and `build_protected_resource_metadata()` give
   the 401 / 403 challenges and the RFC 9728 document. A runnable server is in
   [`examples/mcp_order_management`](examples/mcp_order_management).
@@ -616,6 +619,92 @@ The tenant is the producer (the service DID) unless `tenant_ref` says otherwise;
 current context, since a Python server is usually built once. `run_audited_tool` / `async_run_audited_tool` wrap a
 single handler. `HelixClient.get_audit_log(cursor=...)` reads the log one page at a time
 (`{"items": [...], "nextCursor": ...}`). The order-management sample reads `AUDIT_DELIVERY` and `AUDIT_OUTBOX_DIR`.
+
+## Three ways in, one principal: HelixID OAuth, your own keys, "credentials required" (`helix_mcp_middleware`)
+
+Beside KYA-OS request proofs, the gate takes three kinds of caller, and hands every identified one to you as a
+`HelixPrincipal` on `caller.principal` (`auth_method`, a stable `id`, `verified_agent`, `scopes`, and `agent_did`,
+`subject`, `issuer`, `client_id`, `credential_id`, `level`, `legacy` where they apply; `principal_dict()` gives the
+camelCase form the JS package uses):
+
+| `auth_method` | How the caller got in | `verified_agent` | Recorded as |
+|---|---|---|---|
+| `kyaos` | KYA-OS request proof / delegation chain | yes | its DID; `proof.verified`, source `delegation` |
+| `helix-oauth` | access token from HelixID's authorization server (`helix_oauth()`) | yes | the Helix-held agent DID (`act.sub`); source `grant`, `grantRef` = the consent grant |
+| `oauth` | access token from a third-party authorization server | no | keyed commitment of `sub`; source `policy` |
+| `legacy` | your own API key or token (`legacy.validate`) | no | keyed commitment of the key's owner; source `policy` |
+
+Every decision of an identified caller carries `authorization.verificationCode: auth:<method>`, so a dashboard can
+compare key-based and verified calls (HelixID's account audit view does).
+
+**HelixID OAuth** lets MCP clients with no SDK connect as verified agents (MCP Authorization: RFC 9728 → RFC 8414 →
+dynamic client registration → PKCE). Register the MCP server as an OAuth resource at your Helix API, with your own
+login page as its `loginUrl`, then:
+
+```python
+from helix_mcp_middleware import HelixMcpGate, create_helix_oauth_login, helix_oauth
+
+resource = "https://orders.example/mcp"
+app = HelixMcpGate(mcp_app, resource=resource, tool_scopes=tool_scopes, oauth=helix_oauth(HELIX_API_URL, resource))
+# The gate now advertises HELIX_API_URL as its authorization server (RFC 9728), unless you pass authorization_servers.
+
+# Your login page: Helix sends the browser to loginUrl?helix_authorization=<id> (HELIX_AUTHORIZATION_PARAM).
+login = create_helix_oauth_login(HELIX_API_URL, service_did, signer)
+
+def oauth_login(request):                                    # behind your own sign-in
+    authorization_id = login.authorization_id_of(str(request.url))
+    return RedirectResponse(login.complete(authorization_id, request.user.id).url, status_code=303)
+    # Helix asks the user's consent, then returns a code to the client
+```
+
+The token's `sub` is a hash of your service DID and your user id (`serviceUserRefOf` in `@helixid/core`); `act.sub` is
+the agent HelixID holds for that client and user; `scope` is what the user granted. `helix_oauth()` and
+`create_helix_oauth_login()` have no default URL: nothing is sent to `api.helixid.dev` unless you name it.
+`helix_sdk.consent.sign_oauth_login_assertion()` signs the assertion alone, for a login page built another way.
+
+**Your own keys** keep working while clients move over:
+
+```python
+from helix_mcp_middleware import LegacyAuthOptions, LegacyPrincipal
+
+def validate(credential):                                    # LegacyCredential(header, value, scheme); None = not one of yours
+    key = keys.find(credential.value)
+    return key and LegacyPrincipal(principal_id=key.account_id, scopes=key.scopes, label=key.name)
+
+app = HelixMcpGate(mcp_app, resource=resource, tool_scopes=tool_scopes,
+                   legacy=LegacyAuthOptions(validate=validate, headers=["x-api-key"]))  # default ["authorization"]
+```
+
+A bearer JWT from a configured `oauth` issuer always goes to OAuth; any other `Authorization` value goes to `validate`
+first (an unknown bearer then goes on to OAuth when one is configured). A key `validate` does not know is
+`LEGACY_KEY_INVALID` (401 `invalid_token`); a key in another header next to another credential is
+`CREDENTIAL_CONFLICT`. Scopes apply to legacy callers as to anyone else. A `validate` that raises is a server fault
+(500), not a refusal; under `async_helixid_mcp_middleware` (and `HelixMcpGate`) it may be `async`.
+
+**"Credentials required"** moves a tool to verified agents only. `credentials_required=True` covers every gated
+method; `tools={"refund_order": {"credentials_required": True}}` one tool (`False` exempts one). It is checked after
+the scopes and before the Card level. A `legacy` or `oauth` caller gets `CredentialsRequiredError`
+(`CREDENTIALS_REQUIRED`):
+
+```
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer error="insufficient_user_authentication", error_description="<upgrade message>",
+                  resource_metadata="https://orders.example/.well-known/oauth-protected-resource/mcp", KyaOS ...
+
+{ "error": "insufficient_user_authentication", "error_description": "<upgrade message>",
+  "upgrade": { "message": "<upgrade message>", "url": "<upgrade url>", "authorization_servers": ["<HELIX_API_URL>"] } }
+```
+
+`upgrade={"message": ..., "url": ...}` sets what callers are told (default `DEFAULT_UPGRADE_MESSAGE`); a bad setting
+raises when the gate is built. The refusal is audited as `authorization.denied` with reason `credentials_required`. A
+HelixID OAuth agent missing a scope gets the ordinary `insufficient_scope` 403 naming it (it signs in again for more),
+never the KYA-OS consent challenge.
+
+Upgrading: `auth_method` (on `AuthorizedCaller` and in audit events) now also takes `'helix-oauth'` and `'legacy'`,
+`AuthorizedCaller` has the new fields above (an equality check against a hand-built one needs `principal`), and typed
+authorization evidence carries `verificationCode`. Nothing else changes unless you set `helix_oauth()`, `legacy` or
+`credentials_required`. The order-management sample shows all three from the environment
+([`examples/mcp_order_management`](examples/mcp_order_management)).
 
 ## KYA-OS session, replay store and response proof (`helix_mcp_middleware`, story L2-A)
 
