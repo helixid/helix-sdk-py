@@ -1,5 +1,19 @@
 # Changelog
 
+## [6.2.0](https://github.com/helixid/helix-sdk-py/compare/helixid-sdk-py-v6.1.0...helixid-sdk-py-v6.2.0) (2026-12-18)
+
+
+### Features
+
+* ask for pull requests, issues, CI results and workflow files on GitHub connections ([2f31ad1](https://github.com/helixid/helix-sdk-py/commit/2f31ad1703249d7d122be54fd70f7a059af481f7))
+* GitHub permissions: github_scope, request_connection extras, replacing links, helix connect --with ([ea4663b](https://github.com/helixid/helix-sdk-py/commit/ea4663bc13cc03d59e0041fbd934163463000b1b))
+* helix connect --with adds pull requests, issues, CI results or workflow files ([3bd13fa](https://github.com/helixid/helix-sdk-py/commit/3bd13fa661781114c71f363c2ad5e8060cadfc88))
+
+
+### Documentation
+
+* GitHub permissions, the replacing link and what gh pr create needs ([04ef629](https://github.com/helixid/helix-sdk-py/commit/04ef6294abfad0a788119c0f6d540d6ea83b973a))
+
 ## [6.1.0](https://github.com/helixid/helix-sdk-py/compare/helixid-sdk-py-v6.0.0...helixid-sdk-py-v6.1.0) (2026-12-15)
 
 
