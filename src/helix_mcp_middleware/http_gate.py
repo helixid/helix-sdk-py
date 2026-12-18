@@ -44,6 +44,7 @@ from .gate_audit import GateAudit, GateAuditCheck, GateAuditSettings, create_gat
 from .kyaos.nonce_store_env import nonce_store_from_env
 from .kyaos.runtime import KyaOsDenied, KyaOsNeedsAuthorization
 from .metadata import build_protected_resource_metadata, protected_resource_metadata_url, to_http_error_response
+from .oauth import oauth_issuers_of
 from .middleware import async_helixid_mcp_middleware
 from .types import MCPMiddlewareOptions
 from .verify_locally import LocalVerifierOptions, recorded_by_audit_trail, unrecorded_reporter
@@ -67,7 +68,8 @@ class HelixMcpGateOptions(MCPMiddlewareOptions):
     resource: str = ""
     """This server's MCP endpoint URL, e.g. ``https://orders.example/mcp``. Its path is gated; the RFC 9728 metadata is served for it."""
     authorization_servers: Optional[Sequence[str]] = None
-    """Advertised in the RFC 9728 metadata for OAuth clients."""
+    """Advertised in the RFC 9728 metadata for OAuth clients, and named in a ``credentials_required`` refusal. Default:
+    the issuer of each :func:`helix_oauth` entry in ``oauth``, so MCP clients find HelixID's sign-in; none otherwise."""
     resource_name: Optional[str] = None
     """``resource_name`` in the RFC 9728 metadata."""
     scopes_supported: Optional[Sequence[str]] = None
@@ -197,8 +199,13 @@ class HelixMcpGate:
             if opts.scopes_supported is not None
             else list(dict.fromkeys(s for table in (opts.tool_scopes, opts.resource_scopes, opts.prompt_scopes) for scopes in (table or {}).values() for s in scopes))
         )
+        # HelixID's sign-in, when the gate takes its tokens and the host named no authorization server.
+        helix_issuers = [issuer for issuer, method in oauth_issuers_of(opts.oauth) if method == "helix-oauth"]
+        self.authorization_servers: Optional[List[str]] = (
+            list(opts.authorization_servers) if opts.authorization_servers is not None else (helix_issuers or None)
+        )
         self.metadata = build_protected_resource_metadata(
-            opts.resource, authorization_servers=opts.authorization_servers, scopes_supported=advertised, resource_name=opts.resource_name
+            opts.resource, authorization_servers=self.authorization_servers, scopes_supported=advertised, resource_name=opts.resource_name
         )
         # The gate's own options, with what the HTTP layer adds: the handshake (listed with no scope, at any level),
         # the audit trail's sink, and the replay store the environment names (or the runtime's) for a verifier built here.
@@ -369,7 +376,7 @@ class HelixMcpGate:
 
                 async def refuse(error: BaseException, proof: Optional[Dict[str, Any]] = None) -> None:
                     # Audited by its code (never its message): denied when the caller is answered 401/403, failed when it is a server fault.
-                    denial = to_http_error_response(error, self.metadata_url, proof=proof)
+                    denial = to_http_error_response(error, self.metadata_url, proof=proof, authorization_servers=self.authorization_servers)
                     if denial is None:
                         if call_audit is not None:
                             call_audit.failed(_reason_code(error))
@@ -407,7 +414,9 @@ class HelixMcpGate:
                                 except Exception as error:  # noqa: BLE001
                                     await refuse(error)
                                     return
-                                scope = {**scope, "state": {**scope.get("state", {}), AUTHENTICATED_AGENT_STATE_KEY: caller.agent_did}}
+                                # Only a KYA-OS credential authenticates a KYA-OS session: the agent signs its own requests.
+                                agent = caller.agent_did if caller.auth_method == "kyaos" else None
+                                scope = {**scope, "state": {**scope.get("state", {}), AUTHENTICATED_AGENT_STATE_KEY: agent}}
                         elif kyaos is None:
                             try:
                                 caller = await self.gate.authorize(tool_call)  # type: ignore[attr-defined]

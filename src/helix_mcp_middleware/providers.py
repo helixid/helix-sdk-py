@@ -109,3 +109,40 @@ def keycloak(
         introspection=_with_endpoint(introspection, f"{issuer}/protocol/openid-connect/token/introspect"),
         introspect_jwts=introspect_jwts,
     )
+
+
+def helix_oauth(
+    helix_url: str,
+    resource: Audience,
+    *,
+    introspection: Optional[OAuthIntrospectionOptions] = None,
+    introspect_jwts: bool = False,
+) -> OAuthIssuerOptions:
+    """HelixID's own OAuth authorization server (parity with helix-sdk-js's ``helixOAuth``), for MCP clients that
+    sign in with no SDK (MCP Authorization: RFC 9728, RFC 8414, dynamic client registration, PKCE). Its access tokens
+    are EdDSA JWTs (``typ: at+jwt``) for one resource: ``sub`` is the provider's user (a hash of the service DID and
+    its user id), ``act.sub`` the Helix-held agent DID acting for them, ``scope`` the scopes the user granted and
+    ``helix_grant`` the consent grant. Callers come out as ``helix-oauth``: verified agents, so they pass
+    ``credentials_required``.
+
+    ``helix_url`` is the Helix API the resource is registered with, and is required: there is no production default.
+    ``resource`` is this MCP server's URL, exactly as registered (the tokens' ``aud``). ``introspection`` (this
+    service's DID and its service API key) also lets revoked tokens be seen before they expire, with
+    ``introspect_jwts``."""
+    issuer = _required(helix_url, "helix_oauth: helix_url").rstrip("/")
+    if not re.match(r"^https?://[^/]", issuer, flags=re.IGNORECASE):
+        raise ValueError(f"helix_oauth: helix_url must be http(s), got {helix_url}")
+    resources = [resource] if isinstance(resource, str) else list(resource)
+    if not resources or any(not isinstance(item, str) or not item.strip() for item in resources):
+        raise ValueError("helix_oauth: resource is required (this MCP server's URL, as registered at Helix)")
+    return OAuthIssuerOptions(
+        issuer=issuer,
+        audience=resource,
+        jwks_uri=f"{issuer}/oauth/jwks.json",
+        algorithms=["EdDSA"],
+        require_access_token_type=True,
+        scope_claims=["scope"],
+        auth_method="helix-oauth",
+        introspection=_with_endpoint(introspection, f"{issuer}/oauth/introspect"),
+        introspect_jwts=introspect_jwts,
+    )

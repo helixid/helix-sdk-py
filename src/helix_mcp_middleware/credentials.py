@@ -24,12 +24,14 @@ See :func:`helix_mcp_middleware.trusted_issuers.is_trusted_issuer`."""
 DEFAULT_TRUSTED_ISSUERS: TrustedIssuers = "*"
 
 _AUTH = re.compile(r"^(\S+)\s+(\S+)$")
+_BARE = re.compile(r"^\S+$")
 
 
 @dataclass(frozen=True)
 class ExtractedCredential:
     kind: str
-    """'proof' (a KYA-OS request proof and/or a carried chain) or 'oauth' (a bearer token alone)."""
+    """'proof' (a KYA-OS request proof and/or a carried chain), 'oauth' (a bearer token alone) or 'legacy' (a
+    provider's own key, with the ``legacy`` option)."""
     token: Optional[str] = None
     """The bearer token, for 'oauth'."""
     proof: Any = None
@@ -38,6 +40,12 @@ class ExtractedCredential:
     """The carried delegation chain, when the request has one."""
     bearer: Optional[str] = None
     """For 'proof': a bearer token sent with the proof, its sender constraint (``cnf`` fusion, section 8.6)."""
+    header: Optional[str] = None
+    """For 'legacy': the header the key came in, lower-cased."""
+    scheme: Optional[str] = None
+    """For 'legacy' in ``Authorization``: the scheme, when the value had one."""
+    value: Optional[str] = None
+    """For 'legacy': the key itself."""
 
 
 def _header_values(headers: Any, name: str) -> List[str]:
@@ -71,28 +79,54 @@ def meta_mapping(meta: Any) -> Mapping[str, Any]:
     return {}
 
 
-def extract_credential(headers: Any = None, meta: Any = None) -> Optional[ExtractedCredential]:
+def extract_credential(headers: Any = None, meta: Any = None, legacy_headers: Optional[Sequence[str]] = None) -> Optional[ExtractedCredential]:
     """The request proof at ``_meta["org.kya-os/request-proof"]`` (or the
     legacy ``org.kya-os/proof@1`` key, the canonical one winning when both are
     present), with the carried chain at ``_meta["org.kya-os/delegation-chain"]``;
     or ``Authorization: Bearer <token>`` for OAuth. Tool arguments are never read.
 
+    With ``legacy_headers`` (the ``legacy`` option's headers), a provider's own key is found too: in one of those
+    headers, or, when they include ``authorization``, as an ``Authorization`` value in another scheme (or none). A
+    bearer token stays 'oauth' here; the gate decides whether it is a legacy key or an OAuth token.
+
     A proof with a bearer token is one credential: the token is the proof's
     sender constraint (``bearer``). A chain without a proof is a KYA-OS
     credential too (it verifies at L2 at most, story C-C). Ambiguity is
-    rejected, never resolved by picking one: two Authorization headers, or a
-    chain without a proof together with a bearer token, raise CREDENTIAL_CONFLICT."""
+    rejected, never resolved by picking one: two Authorization headers, a
+    chain without a proof together with a bearer token, two values of a legacy header, two legacy headers, or a
+    legacy key beside any other credential raise CREDENTIAL_CONFLICT."""
+    names = [name.lower() for name in (legacy_headers or ())]
+    legacy_authorization = "authorization" in names
     bearer: Optional[str] = None
+    legacy: Optional[ExtractedCredential] = None
     authorization = _header_values(headers, "authorization")
     if len(authorization) > 1:
         raise MCPAuthError(CREDENTIAL_CONFLICT, "Multiple Authorization headers were provided")
     if authorization:
-        match = _AUTH.match(authorization[0])
-        if not match:
-            raise MCPAuthError(CREDENTIAL_CONFLICT, "Malformed Authorization header")
-        if match.group(1).lower() == "bearer":
+        value = authorization[0]
+        match = _AUTH.match(value)
+        if match and match.group(1).lower() == "bearer":
             bearer = match.group(2)
+        elif legacy_authorization and match:
+            legacy = ExtractedCredential("legacy", header="authorization", scheme=match.group(1), value=match.group(2))
+        elif legacy_authorization and _BARE.match(value) and value.lower() != "bearer":
+            # A bare key with no scheme, as some providers' clients send it.
+            legacy = ExtractedCredential("legacy", header="authorization", value=value)
+        elif not match:
+            raise MCPAuthError(CREDENTIAL_CONFLICT, "Malformed Authorization header")
         # Any other scheme is not ours; treated as no credential.
+
+    for name in names:
+        if name == "authorization":
+            continue
+        values = _header_values(headers, name)
+        if not values:
+            continue
+        if len(values) > 1:
+            raise MCPAuthError(CREDENTIAL_CONFLICT, f"Multiple {name} headers were provided")
+        if legacy is not None or bearer is not None:
+            raise MCPAuthError(CREDENTIAL_CONFLICT, f"An API key in {name} and another credential were both provided; send one")
+        legacy = ExtractedCredential("legacy", header=name, value=values[0])
 
     fields = meta_mapping(meta)
     proof = read_request_proof(fields)
@@ -102,7 +136,9 @@ def extract_credential(headers: Any = None, meta: Any = None) -> Optional[Extrac
             CREDENTIAL_CONFLICT, "A delegation chain without a request proof and an OAuth bearer token were both provided; send one"
         )
     if proof is not None or chain is not None:
+        if legacy is not None:
+            raise MCPAuthError(CREDENTIAL_CONFLICT, "An API key and a KYA-OS request proof or chain were both provided; send one")
         return ExtractedCredential("proof", proof=proof, chain=chain, bearer=bearer)
     if bearer is not None:
         return ExtractedCredential("oauth", token=bearer)
-    return None
+    return legacy

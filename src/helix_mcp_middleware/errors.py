@@ -9,17 +9,27 @@ error (INSUFFICIENT_SCOPE) so existing handlers keep working."""
 
 from __future__ import annotations
 
-from typing import Optional, Sequence, Tuple
+from typing import Dict, Mapping, Optional, Sequence, Tuple
 
 from helix_sdk.errors import HelixError, InsufficientScopeError
 
 CREDENTIAL_CONFLICT = "CREDENTIAL_CONFLICT"
 OAUTH_TOKEN_INVALID = "OAUTH_TOKEN_INVALID"
+LEGACY_KEY_INVALID = "LEGACY_KEY_INVALID"
+CREDENTIALS_REQUIRED = "CREDENTIALS_REQUIRED"
 TOOL_NOT_PERMITTED = "TOOL_NOT_PERMITTED"
 RESOURCE_NOT_PERMITTED = "RESOURCE_NOT_PERMITTED"
 PROMPT_NOT_PERMITTED = "PROMPT_NOT_PERMITTED"
 
-_STATUS = {CREDENTIAL_CONFLICT: 400, OAUTH_TOKEN_INVALID: 401, TOOL_NOT_PERMITTED: 403, RESOURCE_NOT_PERMITTED: 403, PROMPT_NOT_PERMITTED: 403}
+_STATUS = {
+    CREDENTIAL_CONFLICT: 400,
+    OAUTH_TOKEN_INVALID: 401,
+    LEGACY_KEY_INVALID: 401,
+    CREDENTIALS_REQUIRED: 401,
+    TOOL_NOT_PERMITTED: 403,
+    RESOURCE_NOT_PERMITTED: 403,
+    PROMPT_NOT_PERMITTED: 403,
+}
 
 
 class MCPAuthError(HelixError):
@@ -27,6 +37,18 @@ class MCPAuthError(HelixError):
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(code, message, _STATUS[code])
+
+
+class CredentialsRequiredError(MCPAuthError):
+    """The tool (or method) needs a verified agent and the caller is not one: a provider's own key or a third-party
+    OAuth token (``credentials_required``). Answered 401 ``insufficient_user_authentication`` with the upgrade message,
+    so an MCP client can sign in through HelixID and retry. ``upgrade`` is ``{"message", "url"?}``; ``auth_method`` how
+    the refused caller got in (``legacy``, ``oauth``)."""
+
+    def __init__(self, upgrade: Mapping[str, str], auth_method: str) -> None:
+        super().__init__(CREDENTIALS_REQUIRED, upgrade["message"])
+        self.upgrade: Dict[str, str] = {"message": upgrade["message"], **({"url": upgrade["url"]} if upgrade.get("url") else {})}
+        self.auth_method = auth_method
 
 
 PROOF_MISSING = "PROOF_MISSING"

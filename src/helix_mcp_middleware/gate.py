@@ -25,7 +25,7 @@ RESOURCE_METHODS = frozenset({"resources/read", "resources/subscribe", "resource
 PROMPT_METHODS = frozenset({"prompts/get"})
 """Methods whose target is a prompt name, checked against ``prompt_scopes``."""
 
-_CALLER_REFUSALS = frozenset({"PROOF_MISSING", "PROOF_INVALID", "OAUTH_TOKEN_INVALID", "CREDENTIAL_CONFLICT"})
+_CALLER_REFUSALS = frozenset({"PROOF_MISSING", "PROOF_INVALID", "OAUTH_TOKEN_INVALID", "LEGACY_KEY_INVALID", "CREDENTIAL_CONFLICT"})
 
 
 def method_of(call: Mapping[str, Any]) -> str:

@@ -68,6 +68,13 @@ CONSENT_WITHDRAWAL_TYP = "helix-consent-withdrawal+jwt"
 CONSENT_PASS_TYP = "helix-consent-pass+jwt"
 #: The longest a consent pass may live; Helix refuses a longer one.
 CONSENT_PASS_MAX_SECONDS = 120
+#: A service telling Helix's OAuth authorization server which of its users signed in.
+OAUTH_LOGIN_TYP = "helix-oauth-login+jwt"
+#: The longest a login assertion may live; Helix refuses a longer one.
+OAUTH_LOGIN_MAX_SECONDS = 120
+#: The query parameter Helix adds to the service's login page: the authorization the user is signing in for.
+OAUTH_AUTHORIZATION_PARAM = "helix_authorization"
+_OAUTH_LOGIN_MAX_USER_ID = 256
 
 
 class ConsentReasons:
@@ -254,6 +261,36 @@ def consent_page_url(helix_url: str, request_id: str, consent_pass: Optional[str
     """Helix's consent page for ``request_id``, with the service's pass when given (where the service redirects its user)."""
     page = f"{_trim(helix_url)}/consent/{quote(request_id, safe='')}"
     return page if consent_pass is None else f"{page}?pass={quote(consent_pass, safe='')}"
+
+
+def sign_oauth_login_assertion(
+    helix_url: str,
+    signer: Signer,
+    authorization_id: str,
+    service_user_id: str,
+    *,
+    ttl_seconds: int = OAUTH_LOGIN_MAX_SECONDS,
+    now: Optional[float] = None,
+) -> str:
+    """Service side of Helix's OAuth sign-in (sdk-js ``kyaos.consent.signOAuthLoginAssertion``): after the service's
+    own login page logged its user in, the assertion that tells Helix who it was, for one authorization (the
+    ``helix_authorization`` parameter Helix sent). Short-lived (``ttl_seconds``, 1 to
+    :data:`OAUTH_LOGIN_MAX_SECONDS`) and used once: the service redirects its user with it at once
+    (:func:`oauth_login_url`). Helix keeps only a hash of ``service_user_id`` with the service DID."""
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not 1 <= ttl_seconds <= OAUTH_LOGIN_MAX_SECONDS:
+        raise ValueError(f"sign_oauth_login_assertion: ttl_seconds must be a whole number from 1 to {OAUTH_LOGIN_MAX_SECONDS}")
+    if not isinstance(authorization_id, str) or not authorization_id:
+        raise ValueError(f"sign_oauth_login_assertion: authorization_id is the {OAUTH_AUTHORIZATION_PARAM} parameter Helix sent")
+    if not isinstance(service_user_id, str) or not service_user_id or len(service_user_id) > _OAUTH_LOGIN_MAX_USER_ID:
+        raise ValueError(f"sign_oauth_login_assertion: service_user_id names the logged-in user (1 to {_OAUTH_LOGIN_MAX_USER_ID} characters)")
+    issued = int(now if now is not None else time.time())
+    body = {"authorizationId": authorization_id, "serviceUserId": service_user_id, "exp": issued + ttl_seconds}
+    return _signed_request(body, signer, OAUTH_LOGIN_TYP, f"{_trim(helix_url)}/oauth/authorize/login", issued)
+
+
+def oauth_login_url(helix_url: str, assertion: str) -> str:
+    """Helix's sign-in return endpoint with the service's login ``assertion``: where the service redirects its logged-in user."""
+    return f"{_trim(helix_url)}/oauth/authorize/login?assertion={quote(assertion, safe='')}"
 
 
 def withdraw_consent(helix_url: str, signer: Signer, consent_id: str, *, http: Optional[Http] = None, now: Optional[float] = None) -> Dict[str, Any]:
@@ -922,6 +959,7 @@ def call_with_consent(
 __all__ = [
     "CONSENT_LOOKUP_TYP", "CONSENT_PASS_MAX_SECONDS", "CONSENT_PASS_TYP", "CONSENT_REQUEST_TYP", "CONSENT_WITHDRAWAL_TYP",
     "HELIX_ID_SERVICE_TYPE", "AuthorizationRequired", "CallWithConsentResult", "consent_page_url", "sign_consent_pass",
+    "OAUTH_AUTHORIZATION_PARAM", "OAUTH_LOGIN_MAX_SECONDS", "OAUTH_LOGIN_TYP", "oauth_login_url", "sign_oauth_login_assertion",
     "CalledWithConsent", "ConsentGrantKey", "ConsentGrants", "ConsentPrompt", "ConsentReasons",
     "await_challenge_consent", "await_consent_hop", "call_with_consent", "consent_result_url",
     "create_consent_request", "fetch_consent_result", "find_challenge_consent", "find_consent_grants", "find_filed_consent_grants", "helix_url_of",

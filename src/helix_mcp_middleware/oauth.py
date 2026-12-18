@@ -42,6 +42,28 @@ class AuthResult:
     cnf_jkt: Optional[str] = None
     """The token's RFC 9449 ``cnf.jkt`` when it is sender-constrained: fused with a
     KYA-OS request proof's ``cnf`` for L3 (story C-C, SPEC-ENTITY-CARD section 8.6)."""
+    issuer: Optional[str] = None
+    """The issuer that vouched for the token (the validated ``iss``, or the introspecting issuer's)."""
+    auth_method: Optional[str] = None
+    """Which kind of OAuth caller this is: ``helix-oauth`` for a token from HelixID's authorization server configured
+    through :func:`helix_oauth`, else ``oauth``. A custom ``validate_oauth_token`` may set it; left out, ``oauth``."""
+    actor: Optional[str] = None
+    """RFC 8693 ``act.sub``: the actor the token was issued to act as (HelixID: the agent DID)."""
+    credential_id: Optional[str] = None
+    """HelixID tokens: the consent grant the token rests on (``helix_grant``)."""
+
+
+#: The kinds of OAuth caller: a third-party authorization server, or HelixID's own.
+OAUTH_AUTH_METHODS = ("oauth", "helix-oauth")
+
+
+def actor_of(claims: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """``claims["act"]["sub"]`` (RFC 8693 section 4.1) when it is a non-empty string, else None."""
+    act = claims.get("act") if isinstance(claims, Mapping) else None
+    if not isinstance(act, Mapping):
+        return None
+    sub = act.get("sub")
+    return sub if isinstance(sub, str) and sub else None
 
 
 def cnf_jkt_of(claims: Optional[Mapping[str, Any]]) -> Optional[str]:
@@ -97,6 +119,9 @@ class OAuthIssuerOptions:
     """Minimum gap between refetches triggered by an unknown `kid`."""
     require_access_token_type: bool = False
     """Require the JWT header `typ` to be `at+jwt` (RFC 9068)."""
+    auth_method: Optional[str] = None
+    """``helix-oauth`` marks HelixID's own authorization server (set by :func:`helix_oauth`): its callers are the
+    Helix-held agent in ``act.sub``, verified agents. Default ``oauth``."""
     http: Any = None
     """Injectable for tests: an object with requests-style get() and post()."""
 
@@ -256,7 +281,19 @@ def _check_standard_claims(
         sub = client_id if sub_from_client_id else None
     if not sub:
         raise _invalid("Token has no subject")
-    return AuthResult(sub=sub, scopes=_parse_scopes(claims, options.scope_claims), client_id=client_id, claims=claims, cnf_jkt=cnf_jkt_of(claims))
+    auth_method = options.auth_method or "oauth"
+    grant = claims.get("helix_grant")
+    return AuthResult(
+        sub=sub,
+        scopes=_parse_scopes(claims, options.scope_claims),
+        client_id=client_id,
+        claims=claims,
+        cnf_jkt=cnf_jkt_of(claims),
+        issuer=options.issuer,
+        auth_method=auth_method,
+        actor=actor_of(claims),
+        credential_id=grant if auth_method == "helix-oauth" and isinstance(grant, str) and grant else None,
+    )
 
 
 def _public_key(jwk: Dict[str, Any]) -> Any:
@@ -589,6 +626,21 @@ def _peek_jwt(token: str) -> Optional[Dict[str, Any]]:
         return _decode_segment(parts[1])
     except MCPAuthError:
         return None
+
+
+def jwt_issuer_of(token: str) -> Optional[str]:
+    """The (unverified) ``iss`` of a token shaped like a JWT, else None: only for routing, never for trust."""
+    payload = _peek_jwt(token)
+    iss = payload.get("iss") if isinstance(payload, Mapping) else None
+    return iss if isinstance(iss, str) else None
+
+
+def oauth_issuers_of(options: Optional[OAuthOptions]) -> List[Tuple[str, str]]:
+    """The issuers an ``oauth`` option trusts, each with the kind of caller its tokens make: ``(issuer, auth_method)``."""
+    if options is None:
+        return []
+    entries = [options] if isinstance(options, OAuthIssuerOptions) else list(options)
+    return [(entry.issuer, entry.auth_method or "oauth") for entry in entries]
 
 
 def create_oauth_validator(options: OAuthOptions) -> Validator:

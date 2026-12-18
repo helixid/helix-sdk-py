@@ -817,7 +817,7 @@ class TestAudit:
         assert event["resource"] == {"kind": "public_did", "did": "did:web:svc"}
         assert event["actor"]["kind"] == "keyed_commitment" and event["actor"]["keyId"] == "oauth-subject-v1"
         assert event["reason"] == {"code": "insufficient_scope"}
-        assert event["authorization"] == {"source": "policy", "decision": "denied", "scopeId": "admin"}
+        assert event["authorization"] == {"source": "policy", "decision": "denied", "scopeId": "admin", "verificationCode": "auth:oauth"}
         assert event["details"] == {"family": "authorization", "phase": "denied"}
         assert "name" not in event["action"]  # tool names are withheld by default
         # The subject never enters an event.
@@ -971,7 +971,7 @@ class TestAudit:
         assert memory.event_types == ["proof.verified", "authorization.approved"]
         assert proof["actor"] == approved["actor"] == pairwise_did("did:key:a")
         assert "authorization" not in proof and proof["details"] == {"family": "proof", "phase": "verified", "verificationCode": "KYAOS_PROOF"}
-        assert approved["authorization"] == {"source": "delegation", "decision": "allowed"} and approved["outcome"] == "succeeded"
+        assert approved["authorization"] == {"source": "delegation", "decision": "allowed", "verificationCode": "auth:kyaos"} and approved["outcome"] == "succeeded"
 
     def test_sink_a_helixid_caller_denied(self) -> None:
         memory = MemoryAuditSink()
@@ -980,8 +980,8 @@ class TestAudit:
         sink({"event": "AUTHZ_DENIED", "result": "denied", "authMethod": "kyaos", "agentDid": "did:key:a", "effectiveScopes": [], "reason": "tool is not in toolScopes"})
         events = memory.events
         assert memory.event_types == ["proof.verified", "authorization.denied", "proof.verified", "authorization.denied"]
-        assert events[1]["reason"] == {"code": "insufficient_scope"} and events[1]["authorization"] == {"source": "delegation", "decision": "denied", "scopeId": "write"}
-        assert events[3]["reason"] == {"code": "tool_not_permitted"} and events[3]["authorization"] == {"source": "delegation", "decision": "denied"}
+        assert events[1]["reason"] == {"code": "insufficient_scope"} and events[1]["authorization"] == {"source": "delegation", "decision": "denied", "scopeId": "write", "verificationCode": "auth:kyaos"}
+        assert events[3]["reason"] == {"code": "tool_not_permitted"} and events[3]["authorization"] == {"source": "delegation", "decision": "denied", "verificationCode": "auth:kyaos"}
 
     def test_sink_an_oauth_caller(self) -> None:
         memory = MemoryAuditSink()
@@ -989,7 +989,7 @@ class TestAudit:
         audit.tool_audit_sink()({"event": "AUTHZ_GRANTED", "result": "allowed", "authMethod": "oauth", "oauthSubject": "u-1", "effectiveScopes": ["read"]})
         assert memory.event_types == ["authorization.approved"]
         event = memory.events[0]
-        assert event["actor"] == audit.oauth_actor("u-1") and event["authorization"] == {"source": "policy", "decision": "allowed"}
+        assert event["actor"] == audit.oauth_actor("u-1") and event["authorization"] == {"source": "policy", "decision": "allowed", "verificationCode": "auth:oauth"}
         assert "u-1" not in json.dumps(event)
 
     def test_sink_handles_odd_shapes_and_no_named_caller(self) -> None:
@@ -998,7 +998,7 @@ class TestAudit:
         sink({"event": "AUTHZ_DENIED", "result": "denied", "authMethod": "oauth", "effectiveScopes": [], "toolName": 5, "requiredScope": 7, "delegation": "not-a-dict"})
         sink({"event": "AUTHZ_GRANTED", "result": "allowed", "authMethod": "kyaos", "effectiveScopes": [], "correlationId": "given"})
         events = memory.events
-        assert "actor" not in events[0] and events[0]["reason"] == {"code": "tool_not_permitted"} and events[0]["authorization"] == {"source": "policy", "decision": "denied"}
+        assert "actor" not in events[0] and events[0]["reason"] == {"code": "tool_not_permitted"} and events[0]["authorization"] == {"source": "policy", "decision": "denied", "verificationCode": "auth:oauth"}
         assert "actor" not in events[1] and events[1]["correlationId"] == "given" and events[2]["correlationId"] == "given"
 
     def test_sink_records_the_tool_name_on_the_authorization_event_only_when_include_tool_names(self) -> None:

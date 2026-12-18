@@ -67,6 +67,10 @@ _MAPPED: Dict[str, Tuple[int, str]] = {
     # Story C-C: a verified call below its tool's minimum Card level (RFC 9470's step-up error).
     _errors.PROOF_LEVEL_INSUFFICIENT: (401, "insufficient_user_authentication"),
     _errors.OAUTH_TOKEN_INVALID: (401, "invalid_token"),
+    # A provider's own key that its `legacy.validate` hook did not accept.
+    _errors.LEGACY_KEY_INVALID: (401, "invalid_token"),
+    # The tool needs a verified agent and the caller used a provider key or a third-party token: sign in through HelixID.
+    _errors.CREDENTIALS_REQUIRED: (401, "insufficient_user_authentication"),
     _errors.CREDENTIAL_CONFLICT: (400, "invalid_request"),
     "INSUFFICIENT_SCOPE": (403, "insufficient_scope"),
     _errors.TOOL_NOT_PERMITTED: (403, "insufficient_scope"),
@@ -87,8 +91,23 @@ def _challenge(scheme: str, params: List[Tuple[str, str]]) -> str:
     return f"{scheme} " + ", ".join(f'{k}="{_NOT_ALLOWED.sub(" ", v)}"' for k, v in params)
 
 
+def _upgrade_body(error: Any, message: str, authorization_servers: Optional[Sequence[str]]) -> Dict[str, Any]:
+    """CREDENTIALS_REQUIRED: how to connect as a verified agent, and where to sign in."""
+    upgrade = getattr(error, "upgrade", None)
+    upgrade = upgrade if isinstance(upgrade, Mapping) else {}
+    body: Dict[str, Any] = {"message": upgrade["message"] if isinstance(upgrade.get("message"), str) else message}
+    if isinstance(upgrade.get("url"), str):
+        body["url"] = upgrade["url"]
+    if authorization_servers:
+        body["authorization_servers"] = list(authorization_servers)
+    return body
+
+
 def to_http_error_response(
-    error: Any, resource_metadata_url: str, proof: Optional[Mapping[str, Any]] = None
+    error: Any,
+    resource_metadata_url: str,
+    proof: Optional[Mapping[str, Any]] = None,
+    authorization_servers: Optional[Sequence[str]] = None,
 ) -> Optional[HttpErrorResponse]:
     """Turns an error raised by the middleware into an HTTP auth response: 401
     with `WWW-Authenticate` challenges for both `Bearer` and `KyaOS` (each
@@ -96,7 +115,8 @@ def to_http_error_response(
     refused KYA-OS session, 403 for scope failures. Returns None for errors
     that are not the caller's fault, so the host can answer 5xx. ``proof`` is
     the KYA-OS ``denied`` proof of this refusal (story L2-A), carried in the
-    body as ``_meta["org.kya-os/response-proof"]``."""
+    body as ``_meta["org.kya-os/response-proof"]``. ``authorization_servers`` (the RFC 9728 metadata's) are named in a
+    CREDENTIALS_REQUIRED body, where a refused caller can sign in."""
     code = getattr(error, "code", None)
     mapped = _MAPPED.get(code) if isinstance(code, str) else None
     if mapped is None:
@@ -124,6 +144,7 @@ def to_http_error_response(
             "error_description": message,
             **{key: value for key, value in (("derivedLevel", getattr(error, "derived_level", None)), ("requiredLevel", getattr(error, "required_level", None))) if isinstance(value, str)},
             **(dict(getattr(error, "challenge", None) or {}) if code == "NEEDS_AUTHORIZATION" else {}),
+            **({"upgrade": _upgrade_body(error, message, authorization_servers)} if code == _errors.CREDENTIALS_REQUIRED else {}),
             **({"_meta": {"org.kya-os/response-proof": dict(proof)}} if proof is not None else {}),
         },
     )

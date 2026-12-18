@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -31,8 +32,10 @@ from .credentials import extract_credential, meta_mapping
 from .delegation.headers import has_delegation_headers
 from .delegation.inbound import verify_inbound_delegation_headers
 from .delegation.verification_cache import VerificationCache
+from .credentials_required import CREDENTIALS_REQUIRED_REASON, assert_credentials_policy, credentials_required_for
 from .errors import (
     CREDENTIAL_CONFLICT,
+    LEGACY_KEY_INVALID,
     OAUTH_TOKEN_INVALID,
     PROMPT_NOT_PERMITTED,
     PROOF_INVALID,
@@ -40,6 +43,7 @@ from .errors import (
     RESOURCE_NOT_PERMITTED,
     TOOL_NOT_PERMITTED,
     AuthorizationServerUnavailableError,
+    CredentialsRequiredError,
     LevelError,
     MCPAuthError,
     ProofError,
@@ -47,9 +51,10 @@ from .errors import (
 )
 from .gate import DEFAULT_OPEN_METHODS, PROMPT_METHODS, RESOURCE_METHODS, claimed_did_of, claimed_issuer_of, header_of, method_of, refusal_code_of, target_of
 from .level import LevelPolicy, assert_level_policy, derived_level_of, meets_minimum_level, minimum_level_for
-from .oauth import AuthResult, cnf_jkt_of, create_oauth_validator
+from .oauth import AuthResult, actor_of, cnf_jkt_of, create_oauth_validator, jwt_issuer_of, oauth_issuers_of
+from .principal import VERIFIED_AUTH_METHODS, HelixPrincipal, principal_of
 from .needs_authorization_guard import challenge_for, consent_failure_of, resume_retry
-from .types import MCPMiddlewareOptions, MCPToolCall
+from .types import LegacyCredential, LegacyPrincipal, MCPMiddlewareOptions, MCPToolCall
 from .verify_locally import LocalVerifier, LocalVerifierOptions, create_local_verifier
 
 
@@ -60,10 +65,25 @@ class AuthorizedCaller:
     ``clientDid`` comes from ``agent_did``). Mirrors helix-sdk-js's AuthorizedCaller."""
 
     auth_method: str
-    """'kyaos' or 'oauth'; 'none' for an open method (``open_methods``), let through without checking anyone."""
+    """How the caller got in: 'kyaos' (a request proof or chain), 'helix-oauth' (a token from HelixID's authorization
+    server, ``helix_oauth``), 'oauth' (a third-party authorization server), 'legacy' (the provider's own key,
+    ``legacy.validate``); 'none' for an open method (``open_methods``), let through without checking anyone."""
     scopes: List[str] = field(default_factory=list)
     agent_did: Optional[str] = None
+    """KYA-OS callers: the proof's DID. HelixID OAuth callers: the agent DID the token acts as (``act.sub``)."""
     oauth_subject: Optional[str] = None
+    """OAuth callers (both kinds): the token's ``sub``."""
+    oauth_issuer: Optional[str] = None
+    """OAuth callers: the issuer that vouched for the token."""
+    client_id: Optional[str] = None
+    """OAuth callers: the token's ``client_id``."""
+    credential_id: Optional[str] = None
+    """HelixID OAuth callers: the consent grant the token rests on."""
+    legacy_principal: Optional[str] = None
+    """Legacy callers: the owner the provider's validator named (never the key itself)."""
+    legacy_label: Optional[str] = None
+    principal: Optional[HelixPrincipal] = None
+    """The caller in one shape, whatever the auth method; None for 'none'."""
     level: Optional[str] = None
     """KYA-OS callers: the level the local verifier derived (story F-2)."""
     proof_assurance: Optional[str] = None
@@ -92,7 +112,14 @@ def _caller_of(caller: Dict[str, Any]) -> AuthorizedCaller:
         cnf_diagnostics=list(caller["cnfDiagnostics"]) if caller.get("cnfDiagnostics") else None,
         chain=list(caller["chain"]) if caller.get("chain") else None,
         forwarded_by=caller.get("forwardedBy"),
+        oauth_issuer=caller.get("oauthIssuer"),
+        client_id=caller.get("clientId"),
+        credential_id=caller.get("credentialId"),
+        legacy_principal=caller.get("legacyPrincipal"),
+        legacy_label=caller.get("legacyLabel"),
+        principal=principal_of(caller),
     )
+
 
 class _AsyncCallbackError(TypeError):
     """A configuration error (an async callback behind the sync gate), never a verdict on a token."""
@@ -115,8 +142,38 @@ def _as_auth_result(value: Any) -> Optional[AuthResult]:
     if isinstance(value, dict):
         claims = value.get("claims")
         cnf_jkt = value.get("cnf_jkt") or value.get("cnfJkt") or cnf_jkt_of(claims)
-        return AuthResult(sub=value.get("sub"), scopes=value.get("scopes") or [], client_id=value.get("client_id"), claims=claims, cnf_jkt=cnf_jkt)  # type: ignore[arg-type]
+        return AuthResult(
+            sub=value.get("sub"),  # type: ignore[arg-type]
+            scopes=value.get("scopes") or [],
+            client_id=value.get("client_id") or value.get("clientId"),
+            claims=claims,
+            cnf_jkt=cnf_jkt,
+            issuer=value.get("issuer"),
+            auth_method=value.get("auth_method") or value.get("authMethod"),
+            actor=value.get("actor") or actor_of(claims),
+            credential_id=value.get("credential_id") or value.get("credentialId"),
+        )
     return None
+
+
+def _as_legacy_principal(value: Any) -> Optional[LegacyPrincipal]:
+    """The validator's answer: a LegacyPrincipal, a dict with ``principal_id`` (or ``principalId``), or None."""
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        value = LegacyPrincipal(
+            principal_id=value.get("principal_id", value.get("principalId")),  # type: ignore[arg-type]
+            scopes=value.get("scopes"),
+            label=value.get("label"),
+        )
+    if not isinstance(value, LegacyPrincipal):
+        raise TypeError("legacy.validate must return a LegacyPrincipal, a dict with principal_id, or None")
+    if not isinstance(value.principal_id, str) or not value.principal_id or len(value.principal_id) > 256:
+        raise ValueError("legacy.validate must return a principal_id of 1 to 256 characters, or None")
+    return value
+
+
+_HEADER_NAME = re.compile(r"^[a-z0-9!#$%&'*+.^_`|~-]+$")
 
 
 def _is_local_verifier(value: Any) -> bool:
@@ -151,6 +208,20 @@ def helixid_mcp_middleware(options: MCPMiddlewareOptions) -> Callable[[MCPToolCa
     validate_oauth = options.validate_oauth_token or (
         create_oauth_validator(options.oauth) if options.oauth is not None else None
     )
+    # A bearer JWT from one of these issuers is an OAuth token even when the provider's legacy keys are bearers too.
+    oauth_issuers = frozenset(issuer for issuer, _ in oauth_issuers_of(options.oauth))
+    legacy = options.legacy
+    legacy_headers: Optional[List[str]] = None
+    if legacy is not None:
+        if not callable(getattr(legacy, "validate", None)):
+            raise ValueError("legacy.validate is required")
+        if inspect.iscoroutinefunction(legacy.validate):
+            raise ValueError("`legacy.validate` is async; use async_helixid_mcp_middleware, which awaits it")
+        legacy_headers = [str(name).lower() for name in (legacy.headers if legacy.headers is not None else ["authorization"])]
+        if not legacy_headers or any(not _HEADER_NAME.match(name) for name in legacy_headers):
+            raise ValueError("legacy.headers must name at least one HTTP header, by its name")
+    # Which tools need a verified agent (KYA-OS or HelixID OAuth), and what everyone else is told.
+    upgrade = assert_credentials_policy(options.credentials_required, options.tools, options.upgrade)
     # Story C-C: the minimum Card level per tool, checked after the scopes. A typo in a level raises here, never lowers a bar.
     level_policy = LevelPolicy(options.minimum_level, options.tools, options.l3_minus_satisfies_l3)
     assert_level_policy(level_policy)
@@ -210,7 +281,7 @@ def helixid_mcp_middleware(options: MCPMiddlewareOptions) -> Callable[[MCPToolCa
             "authMethod": caller["authMethod"],
             "effectiveScopes": list(caller["scopes"]),
         }
-        for key in ("agentDid", "oauthSubject", "level", "fresh", "proofAssurance"):
+        for key in ("agentDid", "oauthSubject", "clientId", "credentialId", "legacyPrincipal", "level", "fresh", "proofAssurance"):
             if caller.get(key) is not None:
                 event[key] = caller[key]
         if caller["authMethod"] == "kyaos" and caller.get("level") is not None:
@@ -273,6 +344,49 @@ def helixid_mcp_middleware(options: MCPMiddlewareOptions) -> Callable[[MCPToolCa
             raise MCPAuthError(OAUTH_TOKEN_INVALID, "The access token has no subject")
         return auth
 
+    def oauth_caller(auth: AuthResult) -> Dict[str, Any]:
+        """The caller an accepted access token makes: a HelixID agent (``act.sub``), or a third-party OAuth subject."""
+        caller: Dict[str, Any] = {"authMethod": "oauth", "scopes": list(auth.scopes or []), "oauthSubject": auth.sub}
+        if auth.issuer is not None:
+            caller["oauthIssuer"] = auth.issuer
+        if auth.client_id is not None:
+            caller["clientId"] = auth.client_id
+        if auth.auth_method != "helix-oauth":
+            return caller
+        # HelixID's tokens act for a Helix-held agent: one that names none is not one of them.
+        if not isinstance(auth.actor, str) or not auth.actor.startswith("did:"):
+            raise MCPAuthError(OAUTH_TOKEN_INVALID, "The access token names no agent (act.sub)")
+        caller.update({"authMethod": "helix-oauth", "agentDid": auth.actor})
+        if auth.credential_id is not None:
+            caller["credentialId"] = auth.credential_id
+        return caller
+
+    def validate_legacy(credential: LegacyCredential) -> Optional[LegacyPrincipal]:
+        """The provider's verdict on one of its own keys: the owner, or None for "not mine"."""
+        assert legacy is not None
+        return _as_legacy_principal(_refuse_awaitable(legacy.validate(credential), "legacy.validate"))
+
+    def legacy_caller(principal: LegacyPrincipal) -> Dict[str, Any]:
+        scopes = principal.scopes if principal.scopes is not None else (legacy.default_scopes if legacy is not None else None)
+        caller: Dict[str, Any] = {"authMethod": "legacy", "scopes": list(scopes or []), "legacyPrincipal": principal.principal_id}
+        if principal.label is not None:
+            caller["legacyLabel"] = principal.label
+        return caller
+
+    def bearer_caller(token: str) -> Dict[str, Any]:
+        """``Authorization: Bearer <token>``: a JWT from a configured issuer is OAuth; with legacy keys accepted in
+        Authorization anything else is offered to ``legacy.validate`` first, and goes on to OAuth (if configured) when
+        the provider says it is not one of its keys."""
+        issuer = jwt_issuer_of(token)
+        looks_like_oauth = issuer is not None and (issuer in oauth_issuers or (options.validate_oauth_token is not None and not oauth_issuers))
+        if legacy_headers is not None and "authorization" in legacy_headers and not looks_like_oauth:
+            principal = validate_legacy(LegacyCredential(header="authorization", scheme="Bearer", value=token))
+            if principal is not None:
+                return legacy_caller(principal)
+            if validate_oauth is None:
+                raise MCPAuthError(LEGACY_KEY_INVALID, "The API key was rejected")
+        return oauth_caller(validate_bearer(token))
+
     def authorize(tool_call: MCPToolCall) -> AuthorizedCaller:
         """Every request goes through here. An open method (``open_methods``)
         passes unchecked; any other needs a verified caller, and every refusal is
@@ -318,12 +432,13 @@ def helixid_mcp_middleware(options: MCPMiddlewareOptions) -> Callable[[MCPToolCa
             meta = meta_mapping(tool_call.get("_meta"))
             if read_request_proof(meta) is not None or read_carried_chain(meta) is not None:
                 raise MCPAuthError(CREDENTIAL_CONFLICT, "Downstream delegation headers and a KYA-OS request proof or chain were both provided; send one")
-        credential = None if forwarded else extract_credential(tool_call.get("headers"), tool_call.get("_meta"))
+        credential = None if forwarded else extract_credential(tool_call.get("headers"), tool_call.get("_meta"), legacy_headers)
         if credential is None and not forwarded:
             raise ProofError(
                 PROOF_MISSING,
                 'No credentials: send a KYA-OS request proof in _meta["org.kya-os/request-proof"]'
-                + (", or Authorization: Bearer" if validate_oauth else ""),
+                + (", or Authorization: Bearer" if validate_oauth else "")
+                + (f", or an API key ({', '.join(legacy_headers)})" if legacy_headers is not None else ""),
             )
 
         caller: Dict[str, Any]
@@ -401,10 +516,15 @@ def helixid_mcp_middleware(options: MCPMiddlewareOptions) -> Callable[[MCPToolCa
                 caller["cnfDiagnostics"] = cnf_diagnostics
             if isinstance(credential.chain, list) and credential.chain:
                 caller["chain"] = credential.chain
+        elif credential is not None and credential.kind == "legacy":
+            assert credential.header is not None and credential.value is not None
+            offered = validate_legacy(LegacyCredential(header=credential.header, value=credential.value, scheme=credential.scheme))
+            if offered is None:
+                raise MCPAuthError(LEGACY_KEY_INVALID, "The API key was rejected")
+            caller = legacy_caller(offered)
         else:
             assert credential is not None and credential.token is not None
-            auth = validate_bearer(credential.token)
-            caller = {"authMethod": "oauth", "scopes": list(auth.scopes or []), "oauthSubject": auth.sub}
+            caller = bearer_caller(credential.token)
 
         # Authorization, by method. With a tool_scopes map the default is deny:
         # an unlisted tool (or a call with no tool name) never runs. Resources and
@@ -459,6 +579,12 @@ def helixid_mcp_middleware(options: MCPMiddlewareOptions) -> Callable[[MCPToolCa
                 raise challenge
             audit(ctx, caller, {"scope": missing, "reason": "insufficient scope"})
             raise ToolScopeError(missing, required)
+
+        # A tool that needs a verified agent refuses a provider's key or a third-party token, after the scopes
+        # (so a caller missing a scope learns that first), with the message that tells it how to upgrade.
+        if credentials_required_for(options.credentials_required, options.tools, tool_name) and caller["authMethod"] not in VERIFIED_AUTH_METHODS:
+            audit(ctx, caller, {"reason": "credentials required", "reasonCode": CREDENTIALS_REQUIRED_REASON})
+            raise CredentialsRequiredError(upgrade, caller["authMethod"])
 
         # The level, after the scopes (story C-C): how sure we are the caller is that agent right now.
         if caller["authMethod"] == "kyaos":
@@ -518,6 +644,7 @@ def async_helixid_mcp_middleware(options: MCPMiddlewareOptions) -> Callable[[MCP
     bridged = replace(
         options,
         verifier=verifier,
+        legacy=replace(options.legacy, validate=_on_loop(options.legacy.validate)) if options.legacy is not None and callable(getattr(options.legacy, "validate", None)) else options.legacy,
         validate_oauth_token=_on_loop(options.validate_oauth_token) if options.validate_oauth_token else None,
         audit_sink=_on_loop(options.audit_sink) if options.audit_sink else None,
         on_audit_error=_on_loop(options.on_audit_error) if options.on_audit_error else None,

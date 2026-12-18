@@ -38,6 +38,7 @@ from helix_mcp_middleware import (
     AuthorizedCaller,
     AuthResult,
     DynamoNonceStore,
+    HelixPrincipal,
     KyaOsAllowed,
     KyaOsDenied,
     KyaOsError,
@@ -901,7 +902,10 @@ class TestGateAuthorize:
     def test_sync_gate_resolves_the_identified_caller(self) -> None:
         gate = helixid_mcp_middleware(self._options())
         call = {"name": "lookup_order", "headers": {"authorization": "Bearer ok"}}
-        assert gate.authorize(call) == AuthorizedCaller(auth_method="oauth", scopes=["orders:read"], oauth_subject="agent-1")  # type: ignore[attr-defined]
+        principal = HelixPrincipal(auth_method="oauth", id="oauth:#agent-1", verified_agent=False, scopes=["orders:read"], subject="agent-1")
+        assert gate.authorize(call) == AuthorizedCaller(  # type: ignore[attr-defined]
+            auth_method="oauth", scopes=["orders:read"], oauth_subject="agent-1", principal=principal
+        )
         assert gate(call) is call
         with pytest.raises(HelixError) as caught:
             gate.authorize({"name": "refund_order", "headers": {"authorization": "Bearer ok"}})  # type: ignore[attr-defined]
@@ -925,7 +929,13 @@ class TestGateAuthorize:
 
         gate = helixid_mcp_middleware(MCPMiddlewareOptions(verifier=Verifier(), tool_scopes={"lookup_order": ["orders:read"]}, minimum_level="L2"))
         caller = gate.authorize({"name": "lookup_order", "_meta": {"org.kya-os/request-proof": {"prf": "org.kya-os/proof.v1"}}})  # type: ignore[attr-defined]
-        assert caller == AuthorizedCaller(auth_method="kyaos", scopes=["orders:read"], agent_did=AGENT, level="L2", proof_assurance="L3-minus", fresh=True, proof_floor=True)
+        principal = HelixPrincipal(
+            auth_method="kyaos", id=AGENT, verified_agent=True, scopes=["orders:read"], agent_did=AGENT, level="L2", proof_assurance="L3-minus"
+        )
+        assert caller == AuthorizedCaller(
+            auth_method="kyaos", scopes=["orders:read"], agent_did=AGENT, level="L2", proof_assurance="L3-minus", fresh=True, proof_floor=True,
+            principal=principal,
+        )
 
 
 class TestHttpRefusalWithProof:

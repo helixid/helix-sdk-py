@@ -191,8 +191,8 @@ def test_reader_can_look_up_but_not_refund_and_both_are_audited(app: App) -> Non
     ]
     granted, denied_event, denied_call = app.audit[1], app.audit[5], app.audit[6]
     assert granted["action"] == {"category": "authorization", "name": "lookup_order"} and granted["outcome"] == "succeeded"
-    assert granted["authorization"] == {"source": "policy", "decision": "allowed"}
-    assert denied_event["authorization"] == {"source": "policy", "decision": "denied", "scopeId": "orders:admin"}
+    assert granted["authorization"] == {"source": "policy", "decision": "allowed", "verificationCode": "auth:oauth"}
+    assert denied_event["authorization"] == {"source": "policy", "decision": "denied", "scopeId": "orders:admin", "verificationCode": "auth:oauth"}
     assert denied_event["reason"] == {"code": "insufficient_scope"} and denied_call["reason"] == {"code": "insufficient_scope"}
     assert denied_call["action"] == {"category": "tool.call", "name": "refund_order"}
     # The OAuth subject is a keyed commitment, the same for both calls, never the subject itself.
