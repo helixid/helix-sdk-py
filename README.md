@@ -210,15 +210,46 @@ An agent can get a user's GitHub token through Helix, for the repositories
 the user allowed.
 
 **What you need.** Only an agent. You don't need a service of your own, a
-service API key or a request-proof gate. The agent's base visa must carry
-`github:repo:read`, `github:repo:write` or both:
+service API key or a request-proof gate. The agent's base visa (the owner's
+capability attestation, set when the owner adds GitHub to the agent in the
+console) must allow what the agent asks for:
 
-- `repo:read:owner/repo` is covered by either one.
-- `repo:write:owner/repo` needs `github:repo:write`.
+- `<kind>:read:owner/repo` needs `github:<kind>:read` or `github:<kind>:write`.
+- `<kind>:write:owner/repo` needs `github:<kind>:write`.
 
-GitHub connects through Helix's GitHub App, the `github-app` connector, with
-the permissions contents (read and write) and metadata (read). Every token is
-narrowed to the repositories and access the user allowed.
+GitHub connects through Helix's GitHub App, the `github-app` connector. Every
+token is narrowed to the repositories and permissions the user allowed, plus
+metadata (read).
+
+**What an agent can ask for.** A scope is `<kind>:<level>:<owner>/<repo>`,
+one repository each. Build it with `github_scope(kind, level, "owner/repo")`
+(`repo_scope(level, "owner/repo")` still builds the code scope):
+
+| Scope | What the token can do | Console option |
+|---|---|---|
+| `repo:read:o/r` | Read code: clone and fetch, no push | Code: Read |
+| `repo:write:o/r` | Read and push code | Code: Write |
+| `pulls:read:o/r` | Read pull requests | |
+| `pulls:write:o/r` | Open and update pull requests | Pull requests |
+| `issues:read:o/r` | Read issues | Issues: Read |
+| `issues:write:o/r` | Open, edit and comment on issues | Issues: Write |
+| `checks:read:o/r` | See CI results (checks and commit statuses) | CI results |
+| `workflows:write:o/r` | Change GitHub Actions workflow files | Workflow files (needs Code: Write) |
+
+`checks` is read only and `workflows` write only. Write covers read of the
+same kind in the same repository; one kind never covers another. Any other
+kind or level raises `ConnectionFlowError` with `helix_code` `invalid_scope`
+before anything is sent. The types are `GitHubScopeKind` and
+`GitHubScopeLevel`.
+
+```python
+from helix_sdk.connections import github_scope, repo_scope
+
+scopes = [repo_scope("write", "acme/api"), github_scope("pulls", "write", "acme/api")]
+```
+
+One token covers the same permissions in every repository it names. Ask for
+different permissions in different repositories in separate token requests.
 
 **Environment.** `HELIX_AGENT_DID` and `HELIX_API_KEY` (Helix holds the
 agent's key), both from the console.
@@ -290,6 +321,27 @@ up on the way is revoked at GitHub and deleted.
 **Read and write also covers read.** A connection the user approved for read
 and write serves read requests too. A read request gets a read-only token.
 
+**Asking for more than the user approved.** When the user already has an
+active connection (same connector, user and label) that does not cover
+everything you ask, `connect` answers with a new link (`link_created`, or
+`link_reused` for the same waiting request) plus:
+
+- `missing_scopes`: the asked scopes the current connection does not cover;
+- `replaces`: that connection's id.
+
+(Helix sends them as `missingScopes` and `replaces`; both stay in the
+answer.) The link asks the user for the old permissions and the new ones
+together, and shows which are new. When they approve, the new connection
+replaces the old one: Helix revokes the old one, its grant and its tokens.
+If they decline, or the link expires, the old connection stays as it was.
+Wait for the new one with `wait_until_active(started)` as usual.
+
+```python
+started = connections.connect("github-app", scopes, app_user_id=app_user_id)
+if started.get("replaces"):
+    print(f"Your current connection does not cover {started['missing_scopes']}; approve the new link")
+```
+
 **Return URL.** Pass `return_url` to `connect` to send the user back to your
 app after they approve or decline, with `?connection=<id>&status=active` (or
 `denied`). It must be one of the agent's allowed return URLs, which the
@@ -302,6 +354,13 @@ with `wait_until_active`.
 links there: a missing scope goes to the agent's Connectors section, a
 revoked agent to the agent's page, a revoked connection to Linked accounts,
 and an unverified email to the verify page.
+
+When the HelixID GitHub App's installation on the account has not been given
+a permission the token needs (for example pull requests, added after the
+owner installed the App), the token request is refused with `helix_code`
+`upstream_permission_missing` (HTTP 403), and `fix_url` links to the
+installation's settings on GitHub, where the account owner accepts the new
+permission.
 
 A request the agent's signer could not sign is a `ConnectionFlowError` too,
 and nothing is sent. With a Helix-held key, when Helix refuses to sign (a
@@ -347,6 +406,18 @@ subprocess.run(["git", "clone", "https://github.com/octo-org/website.git"], env=
 subprocess.run(["gh", "pr", "list", "--repo", "octo-org/website"], env=env, check=True)
 ```
 
+A token does only what its scopes allow. `gh pr create` needs
+`pulls:write` for the repository, and pushing the branch first needs
+`repo:write`:
+
+```python
+scopes = [repo_scope("write", "acme/api"), github_scope("pulls", "write", "acme/api")]
+token = connections.get_token(connection=connection["id"], scope=scopes)
+env = {**os.environ, **kyaos.connections.git_env(token)}
+subprocess.run(["git", "push", "origin", "fix-typo"], env=env, check=True)
+subprocess.run(["gh", "pr", "create", "--repo", "acme/api", "--head", "fix-typo", "--fill"], env=env, check=True)
+```
+
 **Chat agents.** `kyaos.connections.tools(connections, app_user_id)` gives
 three ready-made tools for the agent's model, in this order:
 `list_connections`, `disconnect_connection` and `request_connection`. Each has
@@ -358,17 +429,36 @@ one is disconnected; with several, the tool lists them so the model can ask
 which. A refusal comes back to the model as
 `{"ok": False, "error", "message", "fixUrl"?}`.
 
-`request_connection` takes `{"repository": "owner/repo", "access": "read" | "write"}`
-and calls `connect` for the `github-app` connector. It answers with the link
-for the user, or with "already connected". It never returns a token:
+`request_connection` takes `{"repository": "owner/repo", "access": "read" | "write", "extras"?: [...]}`
+and calls `connect` for the `github-app` connector. `extras` adds permissions
+in the same repository:
+
+| Extra | Scope | When the model asks for it |
+|---|---|---|
+| `pulls` | `pulls:write` | To open or update a pull request (with `access` `write` to push its branch) |
+| `issues:read` | `issues:read` | To read issues |
+| `issues:write` | `issues:write` | To open, edit or comment on issues |
+| `checks` | `checks:read` | To see CI results |
+| `workflows` | `workflows:write` | To change `.github/workflows` files; needs `access` `write` |
+
+An extra it does not know, both issues levels, or `workflows` with `access`
+`read` is refused before anything is sent (`{"ok": False, "error":
+"invalid_request", ...}`). It answers with the link for the user, or with
+"already connected". It never returns a token:
 
 ```python
 {"ok": True, "status": "link", "authorizationUrl": ..., "expiresAt": ..., "connectionId": ...}  # link_created or link_reused
 {"ok": True, "status": "already_connected", "connectionId": ...}
 ```
 
-Its description tells the model to show the link to the user and wait for
-them, and that `already_connected` means carry on.
+When the link replaces a connection that does not cover everything asked,
+the answer also has `missingScopes` and a `message`, for example: "The
+current connection does not cover: open and update pull requests in
+acme/api. Show the user this link to approve; the old connection is replaced
+when they do."
+
+Its description tells the model when to ask for each extra, to show the link
+to the user and wait for them, and that `already_connected` means carry on.
 
 **From the command line.** `helix connect github --repo acme/api --access read --app-user-id u_42`
 checks a connection end to end with no code. It prints the link or "already
@@ -377,8 +467,17 @@ read-only token (also for `--access write`), and prints success or Helix's refus
 token. `helix connections list` and `helix connections disconnect` do the
 rest:
 
+`--with` adds extras, comma-separated: `pulls`, `issues` (read and write),
+`issues:read`, `checks`, `workflows`. `--with workflows` needs `--access
+write`; without it the command stops before sending anything. When the new
+link replaces a connection that does not cover everything, it prints "Your
+current connection does not cover: ...; approve the new link (it replaces
+the old connection)". The check after connecting is still one GET with a
+read-only token.
+
 ```bash
 helix connect github --repo acme/api --access read --app-user-id u_42
+helix connect github --repo acme/api --access write --with pulls,checks --app-user-id u_42
 helix connections list --app-user-id u_42
 helix connections disconnect --app-user-id u_42 --connector github   # or --connection <id>
 ```

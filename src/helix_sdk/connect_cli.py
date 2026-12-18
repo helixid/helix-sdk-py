@@ -8,6 +8,7 @@
 of a connection, as the agent, the same commands as helix-sdk-js's CLI.
 
     helix connect github --repo acme/api --access read --app-user-id u_42
+    helix connect github --repo acme/api --access write --with pulls,checks --app-user-id u_42
     helix connections list --app-user-id u_42
     helix connections disconnect --app-user-id u_42 --connector github
 
@@ -16,10 +17,12 @@ The agent comes from the environment: ``HELIX_AGENT_DID`` with
 you hold). Helix is ``--api-url``, else ``HELIX_API_URL``, else
 ``https://api.helixid.dev``.
 
-``connect`` prints the consent link (or "already connected"), waits for the
-user, gets a read-only token (also for ``--access write``) and makes one
-GitHub call with it (the repository's metadata), then prints success, or the exact refusal with its fix
-link. The token is used once and never printed.
+``connect`` asks for the code access (``--access``) and the extras ``--with``
+names (``pulls``, ``issues``, ``issues:read``, ``checks``, ``workflows``),
+prints the consent link (or "already connected"), waits for the user, gets a
+read-only token (also for ``--access write``) and makes one GitHub call with
+it (the repository's metadata), then prints success, or the exact refusal
+with its fix link. The token is used once and never printed.
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ import argparse
 import os
 from typing import Any, Callable, Dict, List, Mapping, Optional, TextIO, Tuple
 
-from .connections import ConnectionsClient, ConnectOutcomes, repo_scope
+from .connections import ConnectionsClient, ConnectOutcomes, GitHubScopeKind, GitHubScopeLevel, _scopes_in_words, github_scope, repo_scope
 from .crypto.jws import EnvSigner, Signer
 from .errors import ConnectionFlowError
 
@@ -38,6 +41,36 @@ DEFAULT_CONNECT_API_URL = "https://api.helixid.dev"
 #: The names the CLI takes for a connector, and the connector they mean. GitHub is Helix's GitHub App.
 CONNECTORS: Mapping[str, str] = {"github": "github-app", "github-app": "github-app"}
 DISPLAY_NAMES: Mapping[str, str] = {"github-app": "GitHub"}
+
+#: What ``--with`` takes, the scope kind and level each asks for, and how the CLI says it.
+WITH_EXTRAS: Mapping[str, Tuple[GitHubScopeKind, GitHubScopeLevel, str]] = {
+    "pulls": ("pulls", "write", "open pull requests"),
+    "issues": ("issues", "write", "work on issues"),
+    "issues:read": ("issues", "read", "read issues"),
+    "checks": ("checks", "read", "see CI results"),
+    "workflows": ("workflows", "write", "change workflow files"),
+}
+
+
+def parse_with(value: Optional[str], access: str) -> List[Tuple[GitHubScopeKind, GitHubScopeLevel, str]]:
+    """``--with pulls,checks``: the extras, de-duplicated in the order given. Refused before anything is sent: a name
+    it does not take, ``issues`` with ``issues:read``, and ``workflows`` without ``--access write``."""
+    if value is None:
+        return []
+    names = [part.strip().lower() for part in value.split(",") if part.strip()]
+    unknown = [name for name in names if name not in WITH_EXTRAS]
+    if not names or unknown:
+        raise ValueError(f'--with takes {", ".join(WITH_EXTRAS)} (comma-separated), not "{unknown[0] if unknown else value}"')
+    if "issues" in names and "issues:read" in names:
+        raise ValueError("--with takes issues (read and write) or issues:read, not both")
+    if "workflows" in names and access != "write":
+        raise ValueError("--with workflows needs --access write: workflow files are pushed as code")
+    extras: List[Tuple[GitHubScopeKind, GitHubScopeLevel, str]] = []
+    for name in names:
+        if WITH_EXTRAS[name] not in extras:
+            extras.append(WITH_EXTRAS[name])
+    return extras
+
 
 #: ``(url, headers) -> (status, body)``: one GET to GitHub. Default ``requests``.
 GitHubGet = Callable[[str, Mapping[str, str]], Tuple[int, Any]]
@@ -120,6 +153,13 @@ def add_connection_commands(sub: Any) -> None:
     connect.add_argument("connector", help="github (Helix's GitHub App)")
     connect.add_argument("--repo", required=True, metavar="OWNER/REPO", help="the repository to ask for")
     connect.add_argument("--access", default="read", help="read, or write (read and write)")
+    connect.add_argument(
+        "--with",
+        dest="with_extras",
+        metavar="LIST",
+        help="more permissions in the repository, comma-separated: pulls, issues (read and write), issues:read, checks, "
+        "workflows (needs --access write)",
+    )
     connect.add_argument("--app-user-id", required=True, help="your app's own id for the person (Helix creates no account for them)")
     connect.add_argument("--label", help="which of the person's GitHub accounts, when they link several")
     connect.add_argument("--return-url", help="where Helix sends the person afterwards: one of the agent's allowed return URLs")
@@ -141,7 +181,8 @@ def add_connection_commands(sub: Any) -> None:
 
 
 def run_connect(args: argparse.Namespace, client: ConnectionsClient, github_get: GitHubGet, log: Callable[[str], None]) -> Dict[str, Any]:
-    """``helix connect github --repo acme/api --access read --app-user-id u_42``: asks Helix for the connection,
+    """``helix connect github --repo acme/api --access read --app-user-id u_42`` (``--with pulls,checks`` for more
+    permissions in the repository): asks Helix for the connection,
     prints the consent link (or "already connected"), waits for the user, gets a read-only token (also for
     ``--access write``) and makes one GitHub call with it (the repository's metadata). Prints success; raises with the exact refusal. Never prints the
     token. Returns ``{outcome, connection, github: {status, repository}}``."""
@@ -150,18 +191,24 @@ def run_connect(args: argparse.Namespace, client: ConnectionsClient, github_get:
         raise ValueError(f'helix connect checks GitHub only: use "helix connect github", not "{args.connector}"')
     if args.access not in ("read", "write"):
         raise ValueError(f'--access is read or write, not "{args.access}"')
-    scope = repo_scope(args.access, args.repo)
+    extras = parse_with(getattr(args, "with_extras", None), args.access)
+    scopes = [repo_scope(args.access, args.repo)] + [github_scope(kind, level, args.repo) for kind, level, _ in extras]
     # The check is one GET: a read-only token is enough, whatever access the connection has.
     read_scope = repo_scope("read", args.repo)
     timeout = args.timeout
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
         raise ValueError(f'--timeout is a whole number of seconds above 0, not "{timeout}"')
     what = f"read and write {args.repo}" if args.access == "write" else f"read {args.repo}"
+    if extras:
+        what += f" and {', '.join(words for _, _, words in extras)} there"
 
-    started = client.connect(connector, [scope], app_user_id=args.app_user_id, label=args.label, return_url=args.return_url)
+    started = client.connect(connector, scopes, app_user_id=args.app_user_id, label=args.label, return_url=args.return_url)
     if started["outcome"] == ConnectOutcomes.ALREADY_CONNECTED:
         log(f"Already connected: {args.app_user_id} already lets this agent {what}. No link needed.")
     else:
+        if started.get("replaces"):
+            missing = _scopes_in_words(started.get("missing_scopes") or [])
+            log(f"Your current connection does not cover: {missing}; approve the new link (it replaces the old connection)")
         lead = "The link from before is still waiting" if started["outcome"] == ConnectOutcomes.LINK_REUSED else "Ask the user to open this link"
         log(f"{lead} to let this agent {what} (it expires at {started.get('expiresAt')}):")
         log(f"  {started.get('authorizationUrl')}")
