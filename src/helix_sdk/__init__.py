@@ -211,7 +211,7 @@ from .errors import (  # noqa: F401
 )
 from . import codes  # noqa: F401
 
-__version__ = "6.1.0"  # x-release-please-version
+__version__ = "6.2.0"  # x-release-please-version
 
 __all__ = [
     "AgentWallet",
