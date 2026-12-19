@@ -52,8 +52,10 @@ from helix_sdk.entity_card import did_web_for
 ToolAuditEvent = Dict[str, Any]
 """One authorization decision for one tool call, as middleware.py reports it:
 event ('AUTHZ_GRANTED' | 'AUTHZ_DENIED'), result ('allowed' | 'denied'),
-timestamp, authMethod ('kyaos' | 'oauth', or 'none' for a refusal of a caller
-the gate could not identify), effectiveScopes, and when known
+timestamp, authMethod ('kyaos' | 'helix-oauth' | 'oauth' | 'legacy', or 'none' for a refusal of a caller
+the gate could not identify), effectiveScopes, and when known clientId (OAuth callers; not recorded by the trail),
+credentialId (HelixID OAuth callers: the consent grant, recorded as the decision's grantRef), legacyPrincipal (legacy
+callers: the key's owner, never recorded as such),
 agentDid (the DID the request proof verified as), level and fresh (KYA-OS
 callers: the level the local verifier derived, story F-2, and whether every
 status was read live), oauthSubject (never recorded as such), toolName,
@@ -79,9 +81,21 @@ the current ``begin_tool_call()`` context."""
 AuditContext = McpAuditContext
 
 OAUTH_SUBJECT_KEY_ID = "oauth-subject-v1"
+LEGACY_PRINCIPAL_KEY_ID = "legacy-principal-v1"
+
+#: The prefix of the ``authorization.verificationCode`` that names how an identified caller got in.
+AUTH_VERIFICATION_PREFIX = "auth:"
+
+#: Where each kind of caller's authority comes from, as the decision's ``authorization.source``.
+_AUTHORIZATION_SOURCE = {"kyaos": "delegation", "helix-oauth": "grant", "oauth": "policy", "legacy": "policy"}
+
+
+def auth_verification_code(auth_method: str) -> str:
+    """``auth:<method>``: the verification code of every authorization decision of an identified caller."""
+    return f"{AUTH_VERIFICATION_PREFIX}{auth_method}"
 """The keyId of the keyed commitment an OAuth subject is recorded as."""
 
-_GUARD_REASONS = frozenset({"tool is not in toolScopes", "resource is not in resourceScopes", "prompt is not in promptScopes", "insufficient scope", "needs_authorization"})
+_GUARD_REASONS = frozenset({"tool is not in toolScopes", "resource is not in resourceScopes", "prompt is not in promptScopes", "insufficient scope", "needs_authorization", "credentials required"})
 """The guard's own denials of an identified caller; any other reason a KYA-OS caller is denied with is the local verifier's."""
 
 
@@ -215,6 +229,10 @@ class McpAuditTrail:
     def oauth_actor(self, subject: str) -> PartyRef:
         """The actor an OAuth subject is recorded as: a keyed commitment, never the subject itself."""
         return {"kind": "keyed_commitment", "value": keyed_commitment_value(self._oauth_subject_key, subject), "keyId": OAUTH_SUBJECT_KEY_ID}
+
+    def legacy_actor(self, principal_id: str) -> PartyRef:
+        """The actor a legacy key's owner is recorded as: a keyed commitment of ``legacy:<principal_id>``, never the id (or the key)."""
+        return {"kind": "keyed_commitment", "value": keyed_commitment_value(self._oauth_subject_key, f"legacy:{principal_id}"), "keyId": LEGACY_PRINCIPAL_KEY_ID}
 
     # -- one typed event per method ---------------------------------------------
 
@@ -378,7 +396,9 @@ class McpAuditTrail:
         an unfused ``cnf``, and a call below the tool's minimum level is
         ``proof.verified`` then ``authorization.denied`` with reason
         ``proof_level_insufficient``. An OAuth caller: only the authorization event, with the
-        subject as a keyed commitment."""
+        subject as a keyed commitment. A HelixID OAuth caller: only the authorization event, its agent DID the actor
+        and its consent grant the ``grantRef`` (source ``grant``). A legacy caller: only the authorization event, its
+        owner as a keyed commitment. Every decision of an identified caller carries ``verificationCode: auth:<method>``."""
 
         def sink(event: ToolAuditEvent) -> None:
             call = _CURRENT_CALL.get()
@@ -410,9 +430,14 @@ class McpAuditTrail:
             if kyaos:
                 self.proof("verified", "succeeded", verification_code=_kyaos_verification_code(event), context=dict(base))
             decision = "allowed" if allowed else "denied"
-            authorization: Dict[str, Any] = {"source": "delegation" if kyaos else "policy", "decision": decision}
+            method = str(event.get("authMethod"))
+            # How the caller got in rides in the decision itself: the source of its authority and `auth:<method>`.
+            authorization: Dict[str, Any] = {"source": _AUTHORIZATION_SOURCE.get(method, "policy"), "decision": decision}
             if scope_id is not None:
                 authorization["scopeId"] = scope_id
+            if method == "helix-oauth" and isinstance(event.get("credentialId"), str):
+                authorization["grantRef"] = event["credentialId"]
+            authorization["verificationCode"] = auth_verification_code(method)
             context = {**base, "authorization": authorization}
             if allowed:
                 self.authorization("approved", "succeeded", context=context, tool_name=tool_name)
@@ -440,6 +465,9 @@ class McpAuditTrail:
         if event.get("authMethod") == "oauth":
             subject = event.get("oauthSubject")
             return self.oauth_actor(subject) if isinstance(subject, str) else None
+        if event.get("authMethod") == "legacy":
+            principal = event.get("legacyPrincipal")
+            return self.legacy_actor(principal) if isinstance(principal, str) else None
         agent_did = event.get("agentDid")
         return pairwise_did(agent_did) if isinstance(agent_did, str) else None
 
@@ -523,7 +551,10 @@ __all__: List[str] = [
     "AuditSink",
     "McpAuditContext",
     "McpAuditTrail",
+    "AUTH_VERIFICATION_PREFIX",
+    "LEGACY_PRINCIPAL_KEY_ID",
     "OAUTH_SUBJECT_KEY_ID",
+    "auth_verification_code",
     "ToolAuditEvent",
     "ToolCallAudit",
     "create_mcp_audit_trail",

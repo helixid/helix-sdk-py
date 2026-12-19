@@ -262,7 +262,7 @@ class TestAuditSink:
         ]
         assert posted[0]["details"]["verificationCode"] == "KYAOS_PROOF_L3_MINUS_CNF_UNFUSED"
         assert posted[1]["reason"] == {"code": "proof_level_insufficient"}
-        assert posted[1]["authorization"] == {"source": "delegation", "decision": "denied"}
+        assert posted[1]["authorization"] == {"source": "delegation", "decision": "denied", "verificationCode": "auth:kyaos"}
         assert posted[2]["details"]["verificationCode"] == "KYAOS_PROOF_L3"
         assert posted[4]["details"]["verificationCode"] == "KYAOS_PROOF_L3_MINUS_CACHED"
         for body in posted:

@@ -80,6 +80,20 @@ Configuration (environment), the same as the JS sample:
                         or custom {"issuer", "jwksUri"?, "introspection"?: {"clientId", "clientSecret", "endpoint"?}}
   DEMO_MODE=1           local demo only: accept the fixed bearer tokens below instead of an
                         authorization server. Refused unless HOST is loopback.
+  HELIX_OAUTH_URL       HelixID OAuth: MCP clients sign in through HelixID's authorization server (no SDK).
+                        Its tokens are accepted for MCP_RESOURCE and HelixID is advertised in the RFC 9728
+                        metadata. The resource is registered at that Helix API with this server's
+                        /oauth/login as its loginUrl. No default: never api.helixid.dev unless you set it.
+  HELIX_OAUTH_LOGIN_USERS the users /oauth/login signs in, name:password,... (demo accounts); after the sign-in
+                        the page signs the login assertion and sends the browser back to Helix. Needs
+                        SERVICE_DID and SERVICE_SIGNING_KEY. HELIX_OAUTH_SERVICE_NAME brands the page.
+  LEGACY_API_KEYS       this service's own API keys, accepted while clients move over: a JSON object,
+                        key (16+ characters) -> {"principal": "...", "scopes": [...], "label": "..."}.
+                        LEGACY_API_KEY_HEADER is where they come (default x-api-key; authorization takes
+                        Authorization values). Keys are held as sha256 digests only.
+  CREDENTIALS_REQUIRED_TOOLS  tools only verified agents may call (KYA-OS or HelixID OAuth), comma-separated,
+                        or * for every one; a legacy key or third-party token gets 401
+                        insufficient_user_authentication with UPGRADE_MESSAGE (and UPGRADE_URL).
   PUBLIC_ORIGIN         KYA-OS story C-A: serve this server's did.json and card.json (its did:web is
                         derived from the origin and MCP path). Optional with it:
   SERVICE_NAME            the card's display name (default "Order Management (HelixID sample)")
@@ -174,11 +188,15 @@ from helix_mcp_middleware import (
     InboundDelegationSettings,
     read_nonce_store_config,
     entra,
+    helix_oauth,
     keycloak,
     okta,
+    HELIX_AUTHORIZATION_PARAM,
+    create_helix_oauth_login,
 )
 from helix_sdk.verifier import StatusCache
 
+from .access_env import OAUTH_LOGIN_PATH, AccessSettings, credentials_required_options, describe_access, legacy_from_settings, read_access_settings
 from .app import create_order_app
 from .downstream import FORWARD_TOOL, DownstreamOptions
 from .levels import LEVEL_VARIABLES, describe_level_settings, read_level_settings
@@ -719,6 +737,34 @@ def describe_well_known(well_known: Optional[WellKnownMcp], off: Optional[str]) 
     )
 
 
+def oauth_login_from_env(access: AccessSettings, service_did: Optional[str], env: Dict[str, str]) -> Optional[ConsentLogin]:
+    """HelixID OAuth sign-in: Helix sends the browser to /oauth/login?helix_authorization=<id>; after this service's
+    own login the page signs the login assertion and sends the browser back to Helix, which asks the user's consent.
+    None when HELIX_OAUTH_LOGIN_USERS is unset."""
+    helix = access.helix_oauth
+    if helix is None or not helix.users:
+        return None
+    if not service_did or not env.get("SERVICE_SIGNING_KEY"):
+        fail("HELIX_OAUTH_LOGIN_USERS needs SERVICE_DID and SERVICE_SIGNING_KEY (the login assertion is signed by this service)")
+    helix_login = create_helix_oauth_login(helix.helix_url, service_did, EnvSigner(did=service_did, env_var="SERVICE_SIGNING_KEY", env=env))
+
+    def start(authorization_id: str, username: str) -> str:
+        if not authorization_id:
+            raise ValueError("This sign-in link names no authorization: start again from your app")
+        return helix_login.complete(authorization_id, username).url
+
+    return ConsentLogin(
+        helix.users,
+        start,
+        helix.service_name,
+        path=OAUTH_LOGIN_PATH,
+        post_path=OAUTH_LOGIN_PATH,
+        param=HELIX_AUTHORIZATION_PARAM,
+        cookie="order_oauth_session",
+        intro="Sign in to connect your app to your orders.",
+    )
+
+
 def main() -> None:
     env = dict(os.environ)
     try:
@@ -733,8 +779,18 @@ def main() -> None:
     if demo and host not in ("127.0.0.1", "localhost", "::1"):
         fail("DEMO_MODE accepts fixed tokens and is only allowed on a loopback HOST")
     issuers = oauth_issuers_from_env(env, resource)
+    # The other ways in: HelixID OAuth, this service's own keys, and which tools need a verified agent.
+    try:
+        access = read_access_settings(env, [*TOOL_SCOPES, *([FORWARD_TOOL] if env.get("KYAOS_DOWNSTREAM_URL") else [])])
+    except ValueError as error:
+        fail(str(error))
+    if access.helix_oauth is not None:
+        try:
+            issuers.append(helix_oauth(access.helix_oauth.helix_url, resource))
+        except ValueError as error:
+            fail(f"HELIX_OAUTH_URL: {error}")
     if demo and issuers:
-        fail("use either DEMO_MODE or OAUTH_ISSUER / OAUTH_ISSUERS, not both")
+        fail("use either DEMO_MODE or OAUTH_ISSUER / OAUTH_ISSUERS / HELIX_OAUTH_URL, not both")
 
     auth = MCPMiddlewareOptions(
         expected_target_service=service_did or None,
@@ -807,8 +863,12 @@ def main() -> None:
         auth.validate_oauth_token = demo_token
     elif issuers:
         auth.oauth = issuers
-    if auth.verifier is None and auth.validate_oauth_token is None and auth.oauth is None:
-        fail("no way to authenticate callers: set SERVICE_DID (KYA-OS request proofs), OAUTH_ISSUER / OAUTH_ISSUERS, or DEMO_MODE=1")
+    if access.legacy is not None:
+        auth.legacy = legacy_from_settings(access.legacy)
+    if auth.verifier is None and auth.validate_oauth_token is None and auth.oauth is None and auth.legacy is None:
+        fail("no way to authenticate callers: set SERVICE_DID (KYA-OS request proofs), HELIX_OAUTH_URL, OAUTH_ISSUER / OAUTH_ISSUERS, LEGACY_API_KEYS, or DEMO_MODE=1")
+    if access.credentials_required is not None and not service_did and access.helix_oauth is None:
+        fail("CREDENTIALS_REQUIRED_TOOLS leaves those tools to verified agents: set SERVICE_DID (KYA-OS) or HELIX_OAUTH_URL so one can get in")
 
     downstream = downstream_from_env(env, service_did, audit)
     identity = identity_from_env(env, resource, service_did)
@@ -819,6 +879,10 @@ def main() -> None:
         consent_login=consent_login,
     )
     well_known, well_known_off = well_known_from_env(env, resource, service_did, kyaos)
+    oauth_login = oauth_login_from_env(access, service_did, env)
+    # Which tools need a verified agent (KYA-OS or HelixID OAuth), on top of the per-tool settings above.
+    auth = replace(auth, **credentials_required_options(auth.tools, access))
+    access_lines = describe_access(access)
     try:
         app = create_order_app(
             resource,
@@ -832,6 +896,7 @@ def main() -> None:
             well_known=well_known,
             downstream=downstream,
             consent_login=consent_login.get("page"),
+            oauth_login=oauth_login,
         )
     except ValueError as error:
         fail(str(error))
@@ -853,6 +918,9 @@ def main() -> None:
         cache = f"redis {env['KYAOS_REDIS_URL']}" if env.get("KYAOS_REDIS_URL") else "in memory"
         print(f"  Revocation:  list proofs verified, cache {cache}, signals {' + '.join(c for c in channels if c) or 'off'}")
     print(f"  OAuth:       {'DEMO tokens demo-reader, demo-admin, demo-agent, demo-agent-2' if demo else ', '.join(i.issuer for i in issuers) or 'off'}")
+    print(f"  HelixID OAuth: {access_lines['helix_oauth']}")
+    print(f"  Legacy keys: {access_lines['legacy']}")
+    print(f"  Credentials required: {access_lines['credentials_required']}")
     audits = [
         f"{' + '.join(gate_audit.urls)} (KYA-OS recorder, {delivery} delivery; tool names {'recorded' if audit.include_tool_names else 'withheld'})"
         if gate_audit is not None and audit is not None

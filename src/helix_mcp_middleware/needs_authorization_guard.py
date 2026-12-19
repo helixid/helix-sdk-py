@@ -55,6 +55,10 @@ def challenge_for(
     agent_did = caller_id(caller)
     if layer is None or agent_did is None or tool_name is None:
         return None
+    # A HelixID OAuth agent widens its scopes by signing in again (the token's consent grant), not by a KYA-OS
+    # challenge its client could not answer: it gets the plain insufficient_scope refusal, with the scopes to ask for.
+    if caller.get("authMethod") == "helix-oauth":
+        return None
     return layer.challenge(
         agent_did=agent_did,
         tool=tool_name,

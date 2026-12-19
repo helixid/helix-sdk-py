@@ -4,7 +4,10 @@
 challenge's link lands on ``GET /consent?start=<id>``. Signed out, the user sees this service's login (demo users
 from KYAOS_CONSENT_USERS); signed in, the service creates the consent request at Helix for that user and redirects
 there with a pass it signed (or, when the user's live grant already answered the request, says it is already allowed). Helix runs no login of its own and opens its page only with that pass. A real service
-uses its own sign-in here instead of the demo users."""
+uses its own sign-in here instead of the demo users.
+
+The same page serves HelixID OAuth sign-in (``/oauth/login?helix_authorization=<id>``): there ``start`` signs the
+login assertion for the authorization and answers Helix's URL to send the browser back to."""
 
 from __future__ import annotations
 
@@ -39,15 +42,38 @@ async def _form(receive: Callable[[], Awaitable[Dict[str, Any]]]) -> Dict[str, s
 
 
 class ConsentLogin:
-    """Answers ``/consent`` and ``/consent/login``; ``handle`` is False for any other request. ``start``: after the
-    login, the Helix consent page URL (with the pass) for that user, or None when the user's live grant already
-    answered the request; raises for a spent or unknown start."""
+    """Answers the page (GET ``path``, default ``/consent``) and its form (POST ``post_path``, default
+    ``<path>/login``); ``handle`` is False for any other request. ``start``: after the login, the Helix URL to send
+    the user to for the id in the ``param`` query parameter (default ``start``), or None when the user's live grant
+    already answered the request; raises for a spent or unknown id. ``cookie`` is the sign-in cookie (default
+    CONSENT_SESSION_COOKIE) and ``intro`` the line above the form."""
 
-    def __init__(self, users: Mapping[str, str], start: Callable[[str, str], Optional[str]], service_name: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        users: Mapping[str, str],
+        start: Callable[[str, str], Optional[str]],
+        service_name: Optional[str] = None,
+        *,
+        path: str = "/consent",
+        post_path: Optional[str] = None,
+        param: str = "start",
+        cookie: str = CONSENT_SESSION_COOKIE,
+        intro: str = "Sign in to review what the agent asks to do.",
+    ) -> None:
         self._users = dict(users)
         self._start = start
         self._name = service_name or "Order Management"
         self._sessions: Dict[str, str] = {}
+        self._path = path
+        self._post_path = post_path or f"{path}/login"
+        self._param = param
+        self._cookie = cookie
+        self._intro = intro
+
+    @property
+    def paths(self) -> Tuple[str, ...]:
+        """The paths it answers."""
+        return tuple(dict.fromkeys((self._path, self._post_path)))
 
     async def _send(self, send: Any, status: int, headers: List[Tuple[bytes, bytes]], body: bytes = b"") -> None:
         await send({"type": "http.response.start", "status": status, "headers": [(b"cache-control", b"no-store"), *headers]})
@@ -66,8 +92,8 @@ class ConsentLogin:
             send,
             status,
             f"Sign in to {self._name}",
-            f"<p>Sign in to review what the agent asks to do.</p>{notice}"
-            f'<form method="post" action="/consent/login" data-testid="sp-login-form"><input type="hidden" name="start" value="{html.escape(start_id)}">'
+            f"<p>{html.escape(self._intro)}</p>{notice}"
+            f'<form method="post" action="{html.escape(self._post_path)}" data-testid="sp-login-form"><input type="hidden" name="start" value="{html.escape(start_id)}">'
             '<label>Username <input name="username" autocomplete="username" required></label>'
             '<label>Password <input name="password" type="password" autocomplete="current-password" required></label>'
             '<button type="submit" data-testid="sp-login-submit">Sign in</button></form>',
@@ -87,17 +113,17 @@ class ConsentLogin:
 
     async def handle(self, scope: Mapping[str, Any], receive: Any, send: Any) -> bool:
         path, method = scope.get("path"), scope.get("method")
-        if path == "/consent" and method == "GET":
+        if path == self._path and method == "GET":
             query = parse_qs((scope.get("query_string") or b"").decode("latin-1"))
-            start_id = (query.get("start") or [""])[0]
-            token = _cookie(scope, CONSENT_SESSION_COOKIE)
+            start_id = (query.get(self._param) or [""])[0]
+            token = _cookie(scope, self._cookie)
             username = self._sessions.get(token) if token is not None else None
             if username is None:
                 await self._login_form(send, start_id)
             else:
                 await self._to_helix(send, start_id, username)
             return True
-        if path == "/consent/login" and method == "POST":
+        if path == self._post_path and method == "POST":
             form = await _form(receive)
             start_id, username = form.get("start", ""), form.get("username", "")
             if username not in self._users or self._users[username] != form.get("password"):
@@ -105,7 +131,7 @@ class ConsentLogin:
                 return True
             token = secrets.token_urlsafe(24)
             self._sessions[token] = username
-            cookie = f"{CONSENT_SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax".encode()
+            cookie = f"{self._cookie}={token}; Path=/; HttpOnly; SameSite=Lax".encode()
             await self._to_helix(send, start_id, username, [(b"set-cookie", cookie)])
             return True
         return False

@@ -470,7 +470,7 @@ def test_the_trails_sink_records_a_kyaos_caller_at_its_level_and_lets_a_failed_w
     assert [event["eventType"] for event in posted] == ["proof.verified", "authorization.approved"]
     assert posted[0]["details"]["verificationCode"] == "KYAOS_PROOF_L3_CACHED"
     assert posted[0]["actor"] == {"kind": "pairwise_did", "did": "did:key:z6Mkagent"}
-    assert posted[1]["authorization"] == {"source": "delegation", "decision": "allowed"}
+    assert posted[1]["authorization"] == {"source": "delegation", "decision": "allowed", "verificationCode": "auth:kyaos"}
 
     class Refusing:
         def append(self, entry: Any) -> None:

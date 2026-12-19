@@ -57,7 +57,10 @@ HelixID, mirroring helix-sdk-js's mcp-middleware package.
 from __future__ import annotations
 
 from .audit import (
+    AUTH_VERIFICATION_PREFIX,
+    LEGACY_PRINCIPAL_KEY_ID,
     OAUTH_SUBJECT_KEY_ID,
+    auth_verification_code,
     AuditContext,
     AuditSink,
     McpAuditContext,
@@ -93,6 +96,9 @@ from .errors import (
     PROOF_LEVEL_INSUFFICIENT,
     PROOF_MISSING,
     AuthorizationServerUnavailableError,
+    CREDENTIALS_REQUIRED,
+    CredentialsRequiredError,
+    LEGACY_KEY_INVALID,
     LevelError,
     MCPAuthError,
     ProofError,
@@ -120,6 +126,7 @@ from .middleware import AuthorizedCaller, async_helixid_mcp_middleware, helixid_
 from .gate import DEFAULT_OPEN_METHODS, PROMPT_METHODS, RESOURCE_METHODS
 from .http_gate import AUTHENTICATED_AGENT_STATE_KEY, HelixMcpGate, HelixMcpGateOptions
 from .oauth import (
+    OAUTH_AUTH_METHODS,
     AuthResult,
     OAuthIntrospectionOptions,
     OAuthIssuerOptions,
@@ -128,8 +135,12 @@ from .oauth import (
     create_jwt_validator,
     create_oauth_validator,
 )
-from .providers import auth0, entra, keycloak, okta
-from .types import MCPMiddlewareOptions, MCPToolCall
+from .providers import auth0, entra, helix_oauth, keycloak, okta
+from .types import LegacyAuthOptions, LegacyCredential, LegacyPrincipal, MCPMiddlewareOptions, MCPToolCall
+# One principal for every way in: KYA-OS, HelixID OAuth, third-party OAuth, the provider's own keys.
+from .principal import VERIFIED_AUTH_METHODS, HelixPrincipal, LegacyIdentity, principal_dict, principal_of
+# Per-tool "credentials required": a verified agent (KYA-OS or HelixID OAuth), not a provider key or third-party token.
+from .credentials_required import CREDENTIALS_REQUIRED_REASON, DEFAULT_UPGRADE_MESSAGE, credentials_required_for
 from .trusted_issuers import attestation_trust, is_trusted_issuer
 from .resolution_fetch import (
     RESOLUTION_MAX_BYTES,
@@ -181,6 +192,25 @@ __all__ = [
     "AUTHENTICATED_AGENT_STATE_KEY",
     "async_helixid_mcp_middleware",
     "MCPMiddlewareOptions",
+    "LegacyAuthOptions",
+    "LegacyCredential",
+    "LegacyPrincipal",
+    "VERIFIED_AUTH_METHODS",
+    "HelixPrincipal",
+    "LegacyIdentity",
+    "principal_dict",
+    "principal_of",
+    "CREDENTIALS_REQUIRED",
+    "CREDENTIALS_REQUIRED_REASON",
+    "CredentialsRequiredError",
+    "DEFAULT_UPGRADE_MESSAGE",
+    "LEGACY_KEY_INVALID",
+    "credentials_required_for",
+    "OAUTH_AUTH_METHODS",
+    "helix_oauth",
+    "AUTH_VERIFICATION_PREFIX",
+    "LEGACY_PRINCIPAL_KEY_ID",
+    "auth_verification_code",
     "MiddlewareVerifierOptions",
     "MCPToolCall",
     "AuthResult",
@@ -291,6 +321,12 @@ from .service_login_consent import *  # noqa: E402,F401,F403
 from .service_login_consent import __all__ as _service_login_consent_all  # noqa: E402
 
 __all__ += _service_login_consent_all
+
+# Sign-in for MCP clients using HelixID as their OAuth authorization server: the provider's login page.
+from .helix_oauth_login import *  # noqa: E402,F401,F403
+from .helix_oauth_login import __all__ as _helix_oauth_login_all  # noqa: E402
+
+__all__ += _helix_oauth_login_all
 
 # KYA-OS session, replay store and server response proof (story L2-A).
 from .kyaos import *  # noqa: E402,F401,F403

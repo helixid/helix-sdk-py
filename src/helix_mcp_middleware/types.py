@@ -36,6 +36,49 @@ on: the tool, resource URI or prompt name (default from the request's params).
 events only."""
 
 
+@dataclass(frozen=True)
+class LegacyCredential:
+    """A provider's own credential as the gate found it, for ``legacy.validate``."""
+
+    header: str
+    """The header it came in, lower-cased (``authorization``, ``x-api-key``, ...)."""
+    value: str
+    """The credential itself (for ``Authorization``, without the scheme). Never logged or audited."""
+    scheme: Optional[str] = None
+    """``Authorization`` only: the scheme (``Bearer``, ``ApiKey``, ...), when the value had one."""
+
+
+@dataclass(frozen=True)
+class LegacyPrincipal:
+    """Who a legacy credential belongs to, as the provider's validator says."""
+
+    principal_id: str
+    """A stable id for the key's owner (an account or key id, never the key): audited only as a keyed commitment."""
+    scopes: Optional[Sequence[str]] = None
+    """The scopes the key carries; default ``legacy.default_scopes``, else none."""
+    label: Optional[str] = None
+    """A display label for the host; never audited."""
+
+
+@dataclass
+class LegacyAuthOptions:
+    """A provider's existing API keys or tokens, accepted beside HelixID credentials while its clients move over
+    (parity with helix-sdk-js's ``LegacyAuthOptions``). Callers come out as ``legacy``: not verified agents, so a tool
+    marked ``credentials_required`` refuses them with an upgrade message."""
+
+    validate: Callable[[LegacyCredential], Any]
+    """The provider's own check: return a :class:`LegacyPrincipal` (or a dict with ``principal_id``, ``scopes``,
+    ``label``), or None for "not one of mine" (an ``Authorization: Bearer`` value then goes on to OAuth, if configured,
+    and is otherwise refused as LEGACY_KEY_INVALID). Raising is a server fault (an MCPAuthError is passed on as the
+    refusal it names). May be async with async_helixid_mcp_middleware."""
+    headers: Optional[Sequence[str]] = None
+    """The headers a legacy credential may come in; default ``["authorization"]``. A bearer JWT from a configured
+    ``oauth`` issuer always goes to OAuth; any other ``Authorization`` value goes to ``validate`` first. A header other
+    than ``Authorization`` cannot be combined with another credential (CREDENTIAL_CONFLICT)."""
+    default_scopes: Optional[Sequence[str]] = None
+    """The scopes of a key whose principal names none."""
+
+
 @dataclass
 class InboundDelegationSettings:
     """How the gate verifies downstream calls carrying KYA-OS delegation headers (story L3-D)."""
@@ -85,6 +128,9 @@ class MCPMiddlewareOptions:
     """Custom bearer-token validation (your own API keys as bearers). Return
     an AuthResult, or a dict with 'sub' and 'scopes'; raise to reject. May be
     async with async_helixid_mcp_middleware (as may `audit_sink`)."""
+    legacy: Optional[LegacyAuthOptions] = None
+    """Accept the provider's own API keys or tokens beside HelixID credentials (``auth_method == "legacy"``),
+    checked by its ``validate`` hook. Off by default."""
     audit_sink: Optional[Callable[[Dict[str, Any]], None]] = None
     """Receives an event for every decision: allowed and refused, for an
     identified caller and for one the gate could not identify (no credential,
@@ -101,7 +147,15 @@ class MCPMiddlewareOptions:
     tools: Optional[Dict[str, Any]] = None
     """Story C-C: per-tool settings, ``{"lookup_order": {"minimum_level": "L2"}}``. ``"require_delegation": True``
     keeps the tool out of an agent's own authority (``allow_own_authority``): the call needs a chain, such as
-    the user's consent, and with ``needs_authorization`` a call without one is answered with the consent challenge."""
+    the user's consent, and with ``needs_authorization`` a call without one is answered with the consent challenge.
+    ``"credentials_required"`` overrides the global setting for that tool (True marks it, False exempts it)."""
+    credentials_required: Optional[bool] = None
+    """Refuse callers that are not verified agents: a provider's key (``legacy``) or a third-party OAuth token. A
+    KYA-OS caller or a HelixID OAuth agent (``helix_oauth``) passes. Default False. Checked after the scopes; a
+    refusal is a 401 ``insufficient_user_authentication`` carrying the ``upgrade`` message."""
+    upgrade: Optional[Dict[str, str]] = None
+    """What a ``credentials_required`` refusal tells the caller: ``{"message"?, "url"?}``; default message
+    ``DEFAULT_UPGRADE_MESSAGE``."""
     l3_minus_satisfies_l3: Optional[bool] = None
     """Story C-C: whether L3-minus (a proof with no token ``cnf`` to fuse) meets an ``L3`` minimum; default True."""
     needs_authorization: Optional["NeedsAuthorization"] = None

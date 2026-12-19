@@ -116,6 +116,7 @@ def create_order_app(
     well_known: Optional[WellKnownMcp] = None,
     downstream: Optional[DownstreamOptions] = None,
     consent_login: Optional[Any] = None,
+    oauth_login: Optional[Any] = None,
 ) -> Any:
     """An ASGI app. `resource` is this server's MCP endpoint URL (MCP is
     served at its path); `auth` is everything except the scopes, which this
@@ -130,7 +131,9 @@ def create_order_app(
     `(path, asgi_app)`: the RFC 8935 receiver of Helix's revocation signals
     (`RevocationSignalClient.asgi_webhook()`), mounted at `path`. `downstream`
     (KYA-OS story L3-D) adds `forward_lookup_order`, which calls another order
-    service on the agent's behalf, forwarding its delegation."""
+    service on the agent's behalf, forwarding its delegation. `consent_login` is this service's
+    consent page (consent_login.py); `oauth_login` its sign-in for HelixID OAuth (`/oauth/login`, the
+    `loginUrl` its OAuth resource is registered with at Helix), the same page on other paths."""
     url = urlsplit(resource)
     if url.scheme not in ("http", "https") or not url.hostname:
         raise ValueError(f"resource must be an http(s) URL, got {resource!r}")
@@ -195,9 +198,10 @@ def create_order_app(
                 return
             if served_identity is not None and await served_identity.handle(scope, receive, send):
                 return
-            # This service's consent page and its login, where consent starts (see consent_login.py).
-            if consent_login is not None and scope["path"] in ("/consent", "/consent/login"):
-                if not await consent_login.handle(scope, receive, send):
+            # This service's consent page and its HelixID OAuth sign-in, each with its login (see consent_login.py).
+            login = next((page for page in (consent_login, oauth_login) if page is not None and scope["path"] in page.paths), None)
+            if login is not None:
+                if not await login.handle(scope, receive, send):
                     await JSONResponse({"error": "not_found"}, status_code=404)(scope, receive, send)
                 return
             if scope["path"] not in (mcp_path, urlsplit(gate.metadata_url).path):
